@@ -30,6 +30,9 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(20) };
     private readonly JsonSerializerOptions _json = new() { PropertyNameCaseInsensitive = true };
     private readonly HashSet<string> _binanceFallbackMarkets = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _traderRequestSlots = new(4, 4);
+    private List<LeaderAccount>? _leaderAccounts;
+    private DateTimeOffset _leadersLoadedAt = DateTimeOffset.MinValue;
     private DateTimeOffset _lastScan = DateTimeOffset.MinValue;
     private DateTimeOffset _lastPricePoll = DateTimeOffset.MinValue;
     private DateTimeOffset _hyperliquidRetryAfter = DateTimeOffset.MinValue;
@@ -238,6 +241,24 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         if (open is not null || store.IsCoolingDown(market.Coin, now)) return;
         var direction = TechnicalAnalysis.GetConfirmedCross(technicals, config, marketData, news);
         if (direction is null) return;
+        if (usedBinance)
+        {
+            store.SetStatus(market, "Başarılı trader akışı Hyperliquid fill verisi gerektiriyor; Binance Spot yedeğiyle sinyal üretilmedi.");
+            return;
+        }
+        var traderFlow = await GetTraderFlowAsync(market, now, ct);
+        if (!traderFlow.Ready)
+        {
+            store.SetStatus(market, $"Teknik {direction} adayı var; başarılı trader teyidi yok: {traderFlow.Message}");
+            return;
+        }
+        if (!string.Equals(direction, traderFlow.Direction, StringComparison.Ordinal))
+        {
+            store.SetStatus(market, $"Teknik {direction} adayı engellendi; son {config.TraderFillLookbackMinutes} dk başarılı trader akışı {traderFlow.Direction} yönünde ({traderFlow.LongAccounts} long / {traderFlow.ShortAccounts} short).");
+            return;
+        }
+        reason += $"; son {config.TraderFillLookbackMinutes} dk trader açılışları {traderFlow.Direction}: {traderFlow.LongAccounts} long / {traderFlow.ShortAccounts} short, {traderFlow.ActiveAccounts} hesap, uzlaşma %{traderFlow.ConsensusPercent:F0}";
+        store.SetStatus(market, reason);
         var trigger = technicals["15m"];
         var last = trigger.Close;
         var risk = trigger.Atr * config.StopAtrMultiple;
@@ -252,6 +273,128 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         else logger.LogWarning("Signal for {Coin} saved locally; email is not configured yet.", market.Coin);
         logger.LogInformation("Created {Direction} signal for {Coin} at {Entry}", direction, market.Coin, last);
     }
+
+    private async Task<TraderFlow> GetTraderFlowAsync(MarketConfig market, DateTimeOffset now, CancellationToken ct)
+    {
+        try
+        {
+            var leaders = await GetLeaderAccountsAsync(ct);
+            var startTime = now.AddMinutes(-Math.Clamp(config.TraderFillLookbackMinutes, 15, 360)).ToUnixTimeMilliseconds();
+            var endTime = now.ToUnixTimeMilliseconds();
+            var results = await Task.WhenAll(leaders.Select(async leader =>
+            {
+                await _traderRequestSlots.WaitAsync(ct);
+                try
+                {
+                    using var response = await _http.PostAsJsonAsync(config.HyperliquidInfoUrl,
+                        new { type = "userFillsByTime", user = leader.Address, startTime, endTime, aggregateByTime = true }, ct);
+                    response.EnsureSuccessStatusCode();
+                    using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                    if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() >= 2000)
+                        return (Leader: leader, NetFreshNotional: 0d, Complete: false);
+                    return (Leader: leader, NetFreshNotional: GetFreshPositionFlow(doc.RootElement, market), Complete: true);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+                { return (Leader: leader, NetFreshNotional: 0d, Complete: false); }
+                finally { _traderRequestSlots.Release(); }
+            }));
+
+            var complete = results.Where(x => x.Complete).ToList();
+            var minNotional = Math.Max(0, config.TraderMinPositionNotionalUsd);
+            var active = complete.Where(x => Math.Abs(x.NetFreshNotional) >= minNotional).ToList();
+            var longCount = active.Count(x => x.NetFreshNotional > 0);
+            var shortCount = active.Count(x => x.NetFreshNotional < 0);
+            var activeCount = longCount + shortCount;
+            if (activeCount < config.TraderMinActiveAccounts)
+                return TraderFlow.NotReady($"yalnızca {activeCount} hesap son pencerede anlamlı yeni pozisyon açmış (gerekli: {config.TraderMinActiveAccounts}; veri alınan: {complete.Count}/{leaders.Count})", longCount, shortCount);
+
+            var longPct = (double)longCount / activeCount;
+            var shortPct = (double)shortCount / activeCount;
+            var threshold = Math.Clamp(config.TraderMinConsensusRatio, 0.5, 1.0);
+            if (longPct >= threshold) return new TraderFlow(true, "LONG", longCount, shortCount, activeCount, longPct * 100, "");
+            if (shortPct >= threshold) return new TraderFlow(true, "SHORT", longCount, shortCount, activeCount, shortPct * 100, "");
+            return TraderFlow.NotReady($"yeni pozisyonlarda yön birliği yetersiz ({longCount} long / {shortCount} short; gereken %{threshold * 100:F0})", longCount, shortCount);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
+        { return TraderFlow.NotReady($"liderlik tablosu/fill kaynağı okunamadı ({ex.Message})", 0, 0); }
+    }
+
+    private async Task<List<LeaderAccount>> GetLeaderAccountsAsync(CancellationToken ct)
+    {
+        if (_leaderAccounts is not null && DateTimeOffset.UtcNow - _leadersLoadedAt < TimeSpan.FromHours(Math.Clamp(config.TraderLeaderboardRefreshHours, 1, 168)))
+            return _leaderAccounts;
+
+        using var response = await _http.GetAsync(config.TraderLeaderboardUrl, ct);
+        response.EnsureSuccessStatusCode();
+        using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+        if (!doc.RootElement.TryGetProperty("leaderboardRows", out var rows) || rows.ValueKind != JsonValueKind.Array)
+            throw new JsonException("leaderboardRows bulunamadı");
+
+        var stats = new List<LeaderAccount>();
+        foreach (var row in rows.EnumerateArray())
+        {
+            if (!row.TryGetProperty("ethAddress", out var addressElement)) continue;
+            var address = addressElement.GetString();
+            if (string.IsNullOrWhiteSpace(address)) continue;
+            if (!TryGetMonthlyStats(row, "perpMonth", out var pnl, out var roi, out var volume) &&
+                !TryGetMonthlyStats(row, "month", out pnl, out roi, out volume)) continue;
+            if (pnl > 0 && roi > 0 && volume > 0) stats.Add(new LeaderAccount(address, pnl, roi, volume));
+        }
+        if (stats.Count == 0) throw new JsonException("Aylık kârlı trader kaydı bulunamadı");
+
+        var count = Math.Clamp(config.TraderLeaderCountPerCategory, 1, 50);
+        var selected = stats.OrderByDescending(x => x.MonthPnl).Take(count)
+            .Concat(stats.OrderByDescending(x => x.MonthVolume).Take(count))
+            .DistinctBy(x => x.Address, StringComparer.OrdinalIgnoreCase).ToList();
+        if (selected.Count == 0) throw new JsonException("İzlenecek trader bulunamadı");
+        _leaderAccounts = selected;
+        _leadersLoadedAt = DateTimeOffset.UtcNow;
+        logger.LogInformation("Loaded {Count} profitable high-volume Hyperliquid accounts for trade-flow confirmation", selected.Count);
+        return selected;
+    }
+
+    private static bool TryGetMonthlyStats(JsonElement row, string period, out double pnl, out double roi, out double volume)
+    {
+        pnl = roi = volume = 0;
+        if (!row.TryGetProperty("windowPerformances", out var windows) || windows.ValueKind != JsonValueKind.Array) return false;
+        foreach (var item in windows.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Array || item.GetArrayLength() < 2 || !string.Equals(item[0].GetString(), period, StringComparison.OrdinalIgnoreCase)) continue;
+            var value = item[1];
+            pnl = N(value, "pnl"); roi = N(value, "roi"); volume = N(value, "vlm");
+            return true;
+        }
+        return false;
+    }
+
+    private static double GetFreshPositionFlow(JsonElement fills, MarketConfig market)
+    {
+        var rows = fills.EnumerateArray()
+            .Where(fill => fill.TryGetProperty("coin", out var coin) && CoinMatches(coin.GetString() ?? "", market.Coin))
+            .OrderBy(fill => L(fill, "time")).ToList();
+        var freshLong = 0d; var freshShort = 0d;
+        foreach (var fill in rows)
+        {
+            var dir = fill.TryGetProperty("dir", out var d) ? d.GetString() ?? "" : "";
+            var size = N(fill, "sz"); var price = N(fill, "px");
+            if (size <= 0 || price <= 0) continue;
+            var notional = size * price;
+            if (dir.Equals("Open Long", StringComparison.OrdinalIgnoreCase)) freshLong += notional;
+            else if (dir.Equals("Open Short", StringComparison.OrdinalIgnoreCase)) freshShort += notional;
+            else if (dir.Equals("Close Long", StringComparison.OrdinalIgnoreCase)) freshLong = Math.Max(0, freshLong - notional);
+            else if (dir.Equals("Close Short", StringComparison.OrdinalIgnoreCase)) freshShort = Math.Max(0, freshShort - notional);
+            else if (dir.Equals("Long > Short", StringComparison.OrdinalIgnoreCase))
+                freshShort += Math.Max(0, size - Math.Abs(N(fill, "startPosition"))) * price;
+            else if (dir.Equals("Short > Long", StringComparison.OrdinalIgnoreCase))
+                freshLong += Math.Max(0, size - Math.Abs(N(fill, "startPosition"))) * price;
+        }
+        return freshLong - freshShort;
+    }
+
+    private static bool CoinMatches(string fillCoin, string configuredCoin) =>
+        fillCoin.Equals(configuredCoin, StringComparison.OrdinalIgnoreCase) ||
+        fillCoin.EndsWith($":{configuredCoin}", StringComparison.OrdinalIgnoreCase) ||
+        configuredCoin.EndsWith($":{fillCoin}", StringComparison.OrdinalIgnoreCase);
 
     private async Task UpdateOpenSignalsAsync(CancellationToken ct)
     {
@@ -414,6 +557,10 @@ static class Extensions { public static int FindIndex<T>(this List<T> list, Pred
 sealed class BotConfig
 {
     public string HyperliquidInfoUrl { get; set; } = "https://api.hyperliquid.xyz/info"; public string BinanceMarketDataUrl { get; set; } = "https://data-api.binance.vision";
+    public string TraderLeaderboardUrl { get; set; } = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard";
+    public int TraderLeaderboardRefreshHours { get; set; } = 24; public int TraderLeaderCountPerCategory { get; set; } = 15;
+    public int TraderFillLookbackMinutes { get; set; } = 60; public int TraderMinActiveAccounts { get; set; } = 3;
+    public double TraderMinConsensusRatio { get; set; } = 0.67; public double TraderMinPositionNotionalUsd { get; set; } = 25000;
     public int WebPort { get; set; } = 5080; public int ScanEveryMinutes { get; set; } = 15; public int LivePricePollSeconds { get; set; } = 10;
     public string[] ScanIntervals { get; set; } = ["15m", "1h", "4h", "1d"]; public string ChartInterval { get; set; } = "1h"; public double Min24hNotionalUsd { get; set; } = 1_000_000;
     public double MaxStopDistancePct { get; set; } = 0.04; public double StopAtrMultiple { get; set; } = 1.5; public double RiskRewardRatio { get; set; } = 2;
@@ -429,6 +576,11 @@ record MarketData(double Mark, double Oracle, double? Funding, double? Premium, 
 record NewsHeadline(string Title, string Source, DateTimeOffset Date);
 record NewsView(int Score, List<NewsHeadline> Headlines, string? Error);
 record TechnicalSnapshot(double Ema20, double Ema50, double Rsi, double Macd, double MacdSignal, double Histogram, double PreviousHistogram, double Atr, double Close);
+record LeaderAccount(string Address, double MonthPnl, double MonthRoi, double MonthVolume);
+record TraderFlow(bool Ready, string Direction, int LongAccounts, int ShortAccounts, int ActiveAccounts, double ConsensusPercent, string Message)
+{
+    public static TraderFlow NotReady(string message, int longs, int shorts) => new(false, "", longs, shorts, longs + shorts, 0, message);
+}
 record SignalRecord(string Id, string Coin, string Dex, string Direction, double Entry, double Stop, double Target, DateTimeOffset CreatedAt, double Rsi, double Ema20, double Ema50, double Macd, double MacdSignal, double MarkAtEntry, string Status, double? ExitPrice, DateTimeOffset? ClosedAt, List<NewsHeadline> Headlines);
 record DashboardState(DateTimeOffset UpdatedAt, List<MarketView> Markets);
 record MarketView(string Coin, string Dex)

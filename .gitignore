@@ -4,3 +4,6 @@ signal-history.json
 bin/
 obj/
 logs/
+.dotnet-cli/
+.nuget/
+build-check/
