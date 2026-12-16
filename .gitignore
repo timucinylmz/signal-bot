@@ -1,0 +1,6 @@
+appsettings.json
+smtp-password.dpapi
+signal-history.json
+bin/
+obj/
+logs/

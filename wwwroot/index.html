@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Perp Sinyal Takip</title><link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header><div><span class="eyebrow">HYPERLIQUID · READ ONLY</span><h1>Perp Sinyal Takip</h1><p>Teknik teyit, fiyat takibi ve varsayımsal sinyal sonuçları</p></div><div class="connection"><i id="dot"></i><span id="updated">Bağlanıyor…</span></div></header>
+  <main>
+    <section class="tiles"><div class="tile"><label>İzlenen market</label><strong id="market-count">—</strong></div><div class="tile"><label>Açık sinyal</label><strong id="active-count">—</strong></div><div class="tile"><label>Hedef / Stop</label><strong id="outcomes">—</strong></div><div class="tile"><label>Tarama zaman dilimleri</label><strong>15 dk · 1 sa · 4 sa · 1 gün</strong></div></section>
+    <section class="layout">
+      <article class="panel chart-panel"><div class="panel-head"><div><span class="eyebrow">TRADINGVIEW PERP · SON 1 AY</span><h2 id="chart-title">Market seçin</h2></div><select id="market-select"></select></div><div class="price-line"><strong id="price">—</strong><span id="price-time">—</span></div><div class="chart-wrap"><div id="tradingview-chart"></div><canvas id="fallback-chart"></canvas></div><div class="chart-caption" id="chart-caption">TradingView Hyperliquid perpetual verisi · zaman dilimini grafiğin üstünden seçin</div><div class="metrics" id="metrics"></div></article>
+      <article class="panel signals-panel"><div class="panel-head"><div><span class="eyebrow">SON SİNYALLER</span><h2>Sonuç takibi</h2></div><span class="pill">Otomatik emir yok</span></div><div id="signals" class="signal-list"><div class="empty">Veri bekleniyor…</div></div></article>
+    </section>
+    <section class="panel watch-panel"><div class="panel-head"><div><span class="eyebrow">WATCHLIST</span><h2>Market görünümü</h2></div><span class="muted">Fiyatlar yaklaşık 10 saniyede yenilenir</span></div><div class="table-scroll"><table><thead><tr><th>Market</th><th>Fiyat</th><th>RSI 15 dk</th><th>EMA20 / 50 · 15 dk</th><th>MACD · 15 dk</th><th>Funding</th><th>24s hacim</th><th>Durum</th></tr></thead><tbody id="markets"></tbody></table></div></section>
+    <footer>Perp grafikleri TradingView Hyperliquid / Trade[XYZ] akışından gelir. Sinyal motoru botun seçili piyasa API verisini kullanır. Sinyaller varsayımsaldır; gerçekleşmiş işlem kaydı veya kâr garantisi değildir.</footer>
+  </main><script src="/app.js"></script>
+</body></html>
