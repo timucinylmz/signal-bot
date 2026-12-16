@@ -19,7 +19,7 @@ Microsoft .NET SDK 10.0.405 bu çalışma alanında `.tools/dotnet` içine kurul
 
 ## Otomatik başlatma ve uyku
 
-`install-startup-shortcut.ps1` kullanıcı Başlangıç klasörüne kısayol koyar. Bot Windows açıldıktan ve kullanıcı oturum açtıktan sonra başlar; oturum açıkken uykuya girip uyanınca çalışmaya devam eder. Uyku sırasında tarama yapılmaz. Oturum kapatılırsa veya Windows kapanırsa bot durur ve sonraki oturum açılışında yeniden başlar. Kısayol aynı Windows hesabında çalışır ki DPAPI parola dosyasını çözebilsin. `run-bot.ps1` öncelikle güncel `runtime` klasöründeki DLL'i başlatır.
+`install-startup-shortcut.ps1` kullanıcı Başlangıç klasörüne kısayol koyar. Bot Windows açıldıktan ve kullanıcı oturum açtıktan sonra başlar; oturum açıkken uykuya girip uyanınca çalışmaya devam eder. Uyku sırasında tarama yapılmaz. Bot süreci kapanırsa `run-bot.ps1` 60 saniye sonra yeniden başlatır. Oturum kapatılırsa veya Windows kapanırsa bot durur ve sonraki oturum açılışında yeniden başlar. Kısayol aynı Windows hesabında çalışır ki DPAPI parola dosyasını çözebilsin. `run-bot.ps1` öncelikle güncel `runtime` klasöründeki DLL'i başlatır.
 
 ## Zaman dilimleri ve sinyal filtresi
 

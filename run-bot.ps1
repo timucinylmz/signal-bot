@@ -12,7 +12,11 @@ try {
     $localDotnet = Join-Path $PSScriptRoot '..\..\.tools\dotnet\dotnet.exe'
     $runtimeDll = Join-Path $PSScriptRoot 'runtime\HyperliquidSignalBot.dll'
     if ((Test-Path $runtimeDll) -and (Test-Path $localDotnet)) {
-        & $localDotnet $runtimeDll *>> $logFile
+        while ($true) {
+            & $localDotnet $runtimeDll *>> $logFile
+            Add-Content -Path $logFile -Value "[$(Get-Date -Format 'u')] Bot process stopped; restarting in 60 seconds."
+            Start-Sleep -Seconds 60
+        }
         return
     }
     $exe = Join-Path $PSScriptRoot 'HyperliquidSignalBot.exe'
