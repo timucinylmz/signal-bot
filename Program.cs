@@ -77,7 +77,12 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             {
                 foreach (var market in config.Markets.Where(m => m.Dex == dex))
                 {
-                    if (!string.IsNullOrWhiteSpace(market.BinanceSymbol)) await UpdateBinancePriceAsync(market, ct);
+                    if (!string.IsNullOrWhiteSpace(market.BinanceSymbol))
+                    {
+                        try { await UpdateBinancePriceAsync(market, ct); }
+                        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+                        { store.SetStatus(market, $"Hyperliquid ve Binance fiyat verisi şu anda erişilemiyor: {ex.Message}"); }
+                    }
                     else store.SetStatus(market, "Hyperliquid API geçici olarak erişilemiyor; bu market için yedek kaynak tanımlı değil.");
                 }
                 continue;
@@ -182,7 +187,12 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             List<Candle> candles;
             if (now < _hyperliquidRetryAfter && !string.IsNullOrWhiteSpace(market.BinanceSymbol))
             {
-                candles = await GetBinanceCandlesAsync(market, interval, now, historyDays, ct);
+                try { candles = await GetBinanceCandlesAsync(market, interval, now, historyDays, ct); }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+                {
+                    store.SetStatus(market, $"Hyperliquid ve Binance mum verisi şu anda erişilemiyor: {ex.Message}");
+                    return;
+                }
                 usedBinance = true;
                 _binanceFallbackMarkets.Add(market.Coin);
                 store.SetStatus(market, "Hyperliquid API geçici olarak erişilemiyor; veri Binance Spot yedeğinden.");
