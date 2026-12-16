@@ -384,9 +384,15 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             else if (dir.Equals("Close Long", StringComparison.OrdinalIgnoreCase)) freshLong = Math.Max(0, freshLong - notional);
             else if (dir.Equals("Close Short", StringComparison.OrdinalIgnoreCase)) freshShort = Math.Max(0, freshShort - notional);
             else if (dir.Equals("Long > Short", StringComparison.OrdinalIgnoreCase))
+            {
+                freshLong = 0;
                 freshShort += Math.Max(0, size - Math.Abs(N(fill, "startPosition"))) * price;
+            }
             else if (dir.Equals("Short > Long", StringComparison.OrdinalIgnoreCase))
+            {
+                freshShort = 0;
                 freshLong += Math.Max(0, size - Math.Abs(N(fill, "startPosition"))) * price;
+            }
         }
         return freshLong - freshShort;
     }
