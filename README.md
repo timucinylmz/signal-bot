@@ -19,7 +19,7 @@ Microsoft .NET SDK 10.0.405 bu çalışma alanında `.tools/dotnet` içine kurul
 
 ## Otomatik başlatma ve uyku
 
-`install-bot-task.ps1` Görev Zamanlayıcı'da kullanıcı oturumu açılınca çalışan görev oluşturur; süreç hata verirse dakikada bir yeniden başlatmayı dener, pil gücünde çalışmayı sürdürür ve Windows uykudan uyandığında süreç devam eder. Uyku sırasında tarama yapılmaz. Bu görev aynı Windows hesabıyla çalışır ki DPAPI parola dosyasını çözebilsin. Hesaptan çıkışta veya Windows kapalıyken tarama durur; sonraki oturum açılışında tekrar başlar.
+`install-startup-shortcut.ps1` kullanıcı Başlangıç klasörüne kısayol koyar. Bot Windows açıldıktan ve kullanıcı oturum açtıktan sonra başlar; oturum açıkken uykuya girip uyanınca çalışmaya devam eder. Uyku sırasında tarama yapılmaz. Oturum kapatılırsa veya Windows kapanırsa bot durur ve sonraki oturum açılışında yeniden başlar. Kısayol aynı Windows hesabında çalışır ki DPAPI parola dosyasını çözebilsin. `run-bot.ps1` öncelikle güncel `runtime` klasöründeki DLL'i başlatır.
 
 ## Zaman dilimleri ve sinyal filtresi
 
