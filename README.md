@@ -1,0 +1,36 @@
+# Hyperliquid Signal Bot
+
+Windows 11 için .NET 10 LTS üzerinde çalışan, Hyperliquid'den halka açık piyasa verisi okuyan ve sinyal e-postası gönderen bot. Yerel izleme paneli `http://127.0.0.1:5080` adresindedir. Emir imzalama/gönderme yoktur.
+
+## SDK ve derleme
+
+Microsoft .NET SDK 10.0.405 bu çalışma alanında `.tools/dotnet` içine kuruldu. Proje kökünden derleyin:
+
+```powershell
+& .\.tools\dotnet\dotnet.exe --version
+& .\.tools\dotnet\dotnet.exe build .\outputs\HyperliquidSignalBot\HyperliquidSignalBot.csproj -c Release
+```
+
+## E-posta ve bot
+
+`appsettings.json` dosyasında gönderen ve alıcı e-posta adresini yerel olarak ayarlayın. Aynı Windows hesabında `store-smtp-password.ps1` çalıştırıp Gmail uygulama parolasını kaydedin. DPAPI ile şifrelenen parola yalnızca o kullanıcı hesabında açılır. Gerçek `appsettings.json` ve parola dosyası Git dışında tutulur; GitHub'a yalnızca örnek ayar dosyası yüklenir.
+
+`run-bot.ps1` botu başlatır ve çıktıyı `logs/bot-runtime.log` dosyasına yazar. Panel aynı bilgisayardaki tarayıcıdan `http://127.0.0.1:5080` adresinde açılır.
+
+## Otomatik başlatma ve uyku
+
+`install-bot-task.ps1` Görev Zamanlayıcı'da kullanıcı oturumu açılınca çalışan görev oluşturur; süreç hata verirse dakikada bir yeniden başlatmayı dener, pil gücünde çalışmayı sürdürür ve Windows uykudan uyandığında süreç devam eder. Uyku sırasında tarama yapılmaz. Bu görev aynı Windows hesabıyla çalışır ki DPAPI parola dosyasını çözebilsin. Hesaptan çıkışta veya Windows kapalıyken tarama durur; sonraki oturum açılışında tekrar başlar.
+
+## Zaman dilimleri ve sinyal filtresi
+
+Her 15 dakikada bir 15 dakika, 1 saat, 4 saat ve 1 günlük **kapanmış** mumlar incelenir. 15 dakikalık MACD(12,26,9) kesişimi gerekir; RSI(14), EMA20/50 ve MACD yönü diğer üç zaman diliminde aynı trendi teyit etmelidir. Ek olarak asgari hacim, mark-oracle farkı, negatif haber başlığı ve ATR stop mesafesi filtreleri uygulanır. Açık sinyal varken yenisi üretilmez; kapanıştan sonra 24 saat beklenir. Stop 1.5 ATR, hedef varsayılan 2R'dir.
+
+Fiyat grafiği TradingView'in gömülü grafiğini kullanır; seçili marketin perpetual sözleşmesini varsayılan olarak 1 saatlik ve son 1 aylık görünümde açar. 15 dk, 1 sa, 4 sa ve 1 gün aralıkları grafiğin üst araç çubuğundan seçilebilir. TradingView'e erişilemediğinde API'den gelen mumlarla yerel mum grafiği gösterilir; hisse/altın için bu yedek mum verisi yoksa TradingView'de açma bağlantısı görünür. Gösterge değerleri Türkçe sayı biçiminde iki ondalık basamakla görüntülenir.
+
+TradingView sembolleri BTC/ETH için Hyperliquid perpetual feed'ini, NVDA/MSFT/GOLD için Trade[XYZ] HIP-3 perpetual feed'ini kullanır. TradingView grafiği görsel veri kaynağıdır; botun RSI/EMA/MACD hesapları ve e-posta sinyalleri aşağıdaki backend piyasa API'sinden hesaplanır.
+
+## Veri kaynağı yedeği
+
+`BTC` ve `ETH` için Hyperliquid veri isteği başarısız olursa kod Binance'in herkese açık **Spot** piyasa verisine geçer (`data-api.binance.vision`). Kaynak panelde ve sinyal e-postasında belirtilir; bu durumda Binance verisinde funding/mark bilgisi yoktur ve Spot fiyatı Hyperliquid perp giriş fiyatından sapabilir. Bu nedenle yedek kaynakla hesaplanan seviyeleri perp için bire bir emir fiyatı saymayın. Hisse ve altın HIP-3 marketlerinde Binance karşılığı ayarlı değildir; onlar Hyperliquid verisi gerektirir.
+
+Sinyal sonuç takibi fiyatın sanal stop/hedefe ulaşmasına göre yapılır; gerçek fill değildir. Ücret, kayma, funding, büyüklük ve fiyat boşlukları tam modellenmez. Haber puanı Google News RSS başlıklarında basit anahtar kelime sayımıdır; finansallar, token ekonomisi ve zincir üstü veri analizi henüz yoktur. Hiçbir filtre kayıp engelleme garantisi vermez.
