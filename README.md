@@ -13,7 +13,7 @@ Microsoft .NET SDK 10.0.405 bu çalışma alanında `.tools/dotnet` içine kurul
 
 ## E-posta ve bot
 
-`appsettings.json` dosyasında gönderen ve alıcı e-posta adresini yerel olarak ayarlayın. Aynı Windows hesabında `store-smtp-password.ps1` çalıştırıp Gmail uygulama parolasını kaydedin. DPAPI ile şifrelenen parola yalnızca o kullanıcı hesabında açılır. Gerçek `appsettings.json` ve parola dosyası Git dışında tutulur; GitHub'a yalnızca örnek ayar dosyası yüklenir.
+E-posta kurulum penceresini açmak için `setup-email.cmd` dosyasına çift tıklayın. Gönderen (`From`), alıcı (`To`) ve Gmail uygulama parolası ayrı ayrı istenir. E-posta adresleri yerel `appsettings.json` dosyasına yazılır; parola DPAPI ile şifrelenerek `smtp-password.dpapi` dosyasına kaydedilir ve yalnızca aynı Windows hesabında açılır. Normal Gmail hesap parolanızı kullanmayın. Gerçek `appsettings.json` ve parola dosyası Git dışında tutulur; GitHub'a yalnızca örnek ayar dosyası yüklenir.
 
 `run-bot.ps1` botu başlatır ve çıktıyı `logs/bot-runtime.log` dosyasına yazar. Panel aynı bilgisayardaki tarayıcıdan `http://127.0.0.1:5080` adresinde açılır.
 
