@@ -19,6 +19,31 @@ builder.Services.AddSingleton(config);
 builder.Services.AddSingleton<BotStore>();
 builder.Services.AddHostedService<BotWorker>();
 var app = builder.Build();
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments("/api"))
+    {
+        var requestHost = context.Request.Host;
+        var isLocalHost = (requestHost.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                           requestHost.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)) &&
+                          requestHost.Port == config.WebPort;
+        var origin = context.Request.Headers.Origin.ToString();
+        var isLocalOrigin = string.IsNullOrEmpty(origin) ||
+                            Uri.TryCreate(origin, UriKind.Absolute, out var originUri) &&
+                            originUri.Scheme == Uri.UriSchemeHttp &&
+                            (originUri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                             originUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)) &&
+                            originUri.Port == config.WebPort;
+
+        if (!isLocalHost || !isLocalOrigin)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+    }
+
+    await next();
+});
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapGet("/api/state", (BotStore store) => Results.Json(store.GetState()));

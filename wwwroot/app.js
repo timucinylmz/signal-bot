@@ -2,6 +2,7 @@ const $ = id => document.getElementById(id);
 let state = null, selected = null;
 const fmt = n => n == null || !Number.isFinite(Number(n)) ? '—' : Number(n).toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2});
 const pct = n => n == null ? '—' : `${(Number(n)*100).toFixed(2)}%`;
+const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 async function refresh(){
   try {
     const response = await fetch('/api/state',{cache:'no-store'}); if(!response.ok) throw new Error('API');
@@ -27,15 +28,15 @@ function render(){
 function renderMarketTable(markets){
   $('markets').innerHTML=markets.map(m=>{
     const t=m.technicals?.['15m'],d=m.marketData,active=(m.signals||[]).find(s=>s.status==='ACTIVE');
-    const label=active?`<span class="tag active">${active.direction}</span>`:`<span class="tag wait">İzlemede</span>`;
-    return `<tr data-coin="${m.coin}"><td><span class="coin">${m.coin}</span><span class="sub">${m.dex||'Hyperliquid'}</span></td><td>${fmt(m.price)}<span class="sub">${m.priceSource||'—'}</span></td><td>${t?fmt(t.rsi,1):'—'}</td><td>${t?`${fmt(t.ema20)} / ${fmt(t.ema50)}`:'—'}</td><td>${t?fmt(t.histogram,5):'—'}</td><td>${d?pct(d.funding):'—'}</td><td>${d?`$${fmt(d.dayNotional,0)}`:'—'}</td><td>${label}<span class="sub">${m.reason||''}</span></td></tr>`;
+    const label=active?`<span class="tag active">${esc(active.direction)}</span>`:`<span class="tag wait">İzlemede</span>`;
+    return `<tr data-coin="${esc(m.coin)}"><td><span class="coin">${esc(m.coin)}</span><span class="sub">${esc(m.dex||'Hyperliquid')}</span></td><td>${fmt(m.price)}<span class="sub">${esc(m.priceSource||'—')}</span></td><td>${t?fmt(t.rsi,1):'—'}</td><td>${t?`${fmt(t.ema20)} / ${fmt(t.ema50)}`:'—'}</td><td>${t?fmt(t.histogram,5):'—'}</td><td>${d?pct(d.funding):'—'}</td><td>${d?`$${fmt(d.dayNotional,0)}`:'—'}</td><td>${label}<span class="sub">${esc(m.reason||'')}</span></td></tr>`;
   }).join(''); document.querySelectorAll('#markets tr').forEach(row=>row.onclick=()=>{selected=row.dataset.coin;render()});
 }
 function renderSignals(signals){
   $('signals').innerHTML=signals.slice(0,30).map(s=>{
     const cls=s.direction==='LONG'?'long':'short';
     const pnl=s.exitPrice==null?'':`<span class="sub">Move: ${pct((s.direction==='LONG'?1:-1)*(s.exitPrice-s.entry)/s.entry)}</span>`;
-    return `<div class="signal-card"><div class="signal-top"><span class="signal-name">${s.coin}<span class="sub">${new Date(s.createdAt).toLocaleString('tr-TR')}</span></span><span class="direction ${cls}">${s.direction}</span><span class="status">${s.status}</span></div><div class="signal-grid"><span>Giriş<b>${fmt(s.entry)}</b></span><span>Stop<b>${fmt(s.stop)}</b></span><span>Hedef<b>${fmt(s.target)}</b></span></div>${pnl}</div>`;
+    return `<div class="signal-card"><div class="signal-top"><span class="signal-name">${esc(s.coin)}<span class="sub">${new Date(s.createdAt).toLocaleString('tr-TR')}</span></span><span class="direction ${cls}">${esc(s.direction)}</span><span class="status">${esc(s.status)}</span></div><div class="signal-grid"><span>Giriş<b>${fmt(s.entry)}</b></span><span>Stop<b>${fmt(s.stop)}</b></span><span>Hedef<b>${fmt(s.target)}</b></span></div>${pnl}</div>`;
   }).join('')||'<div class="empty">Henüz sinyal yok. Bot sadece teyitli MACD kesişimlerinde sinyal üretir.</div>';
 }
 let mountedTradingViewSymbol='';
@@ -49,7 +50,7 @@ function renderChart(m){
     mountedTradingViewSymbol=m.tradingViewSymbol;
     const params=new URLSearchParams({frameElementId:'tv-chart',symbol:m.tradingViewSymbol,interval:'60',range:'1M',theme:'light',style:'1',locale:'tr',toolbarbg:'f3f6fa',hide_top_toolbar:'0',hide_legend:'0',save_image:'0',allow_symbol_change:'0',hideideas:'1',hide_side_toolbar:'1',withdateranges:'1'});
     host.classList.remove('tv-loaded');
-    host.innerHTML=`<iframe class="tv-frame" title="${m.coin} Hyperliquid perpetual fiyat grafiği" src="https://www.tradingview.com/widgetembed/?${params}" allowfullscreen loading="eager" referrerpolicy="strict-origin-when-cross-origin"></iframe><a class="tv-fallback" href="https://www.tradingview.com/chart/?symbol=${encodeURIComponent(m.tradingViewSymbol)}" target="_blank" rel="noopener">TradingView'de aç ↗</a>`;
+    host.innerHTML=`<iframe class="tv-frame" title="${esc(m.coin)} Hyperliquid perpetual fiyat grafiği" src="https://www.tradingview.com/widgetembed/?${params}" allowfullscreen loading="eager" referrerpolicy="strict-origin-when-cross-origin"></iframe><a class="tv-fallback" href="https://www.tradingview.com/chart/?symbol=${encodeURIComponent(m.tradingViewSymbol)}" target="_blank" rel="noopener">TradingView'de aç ↗</a>`;
     const frame=host.querySelector('iframe');
     frame.addEventListener('load',()=>{try{const href=frame.contentWindow.location.href;if(href&&href!=='about:blank')host.classList.add('tv-loaded')}catch{host.classList.add('tv-loaded')}});
   }
