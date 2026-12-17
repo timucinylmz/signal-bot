@@ -15,6 +15,8 @@ var config = JsonSerializer.Deserialize<BotConfig>(await File.ReadAllTextAsync(c
 
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls($"http://127.0.0.1:{config.WebPort}");
+builder.Logging.ClearProviders();
+builder.Logging.AddProvider(new RollingFileLoggerProvider(Path.Combine(Environment.CurrentDirectory, "logs", "bot-runtime.log")));
 builder.Services.AddSingleton(config);
 builder.Services.AddSingleton<BotStore>();
 builder.Services.AddHostedService<BotWorker>();
@@ -52,7 +54,11 @@ app.Run();
 
 sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logger) : BackgroundService
 {
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(20) };
+    private readonly HttpClient _http = new()
+    {
+        Timeout = TimeSpan.FromSeconds(20),
+        MaxResponseContentBufferSize = 8 * 1024 * 1024
+    };
     private readonly JsonSerializerOptions _json = new() { PropertyNameCaseInsensitive = true };
     private readonly HashSet<string> _binanceFallbackMarkets = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _traderRequestSlots = new(4, 4);
@@ -466,8 +472,8 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             var url = config.NewsRssUrlTemplate.Replace("{query}", Uri.EscapeDataString(market.NewsQuery));
             using var response = await _http.GetAsync(url, ct); response.EnsureSuccessStatusCode();
             var doc = XDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-            var rows = doc.Descendants("item").Select(x => new NewsHeadline((string?)x.Element("title") ?? "",
-                (string?)x.Element("source") ?? "News RSS", DateTimeOffset.TryParse((string?)x.Element("pubDate"), out var date) ? date : DateTimeOffset.UtcNow))
+            var rows = doc.Descendants("item").Select(x => new NewsHeadline(Clip((string?)x.Element("title") ?? "", 512),
+                Clip((string?)x.Element("source") ?? "News RSS", 200), DateTimeOffset.TryParse((string?)x.Element("pubDate"), out var date) ? date : DateTimeOffset.UtcNow))
                 .Where(x => x.Date >= DateTimeOffset.UtcNow.AddHours(-config.NewsLookbackHours)).OrderByDescending(x => x.Date).Take(8).ToList();
             var text = string.Join(" ", rows.Select(x => x.Title)).ToLowerInvariant();
             var negatives = new[] { "hack", "exploit", "fraud", "bankruptcy", "lawsuit", "probe", "ban", "misses estimates", "cuts guidance", "outflows", "suspends" };
@@ -505,6 +511,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
 
     private static double N(JsonElement e, string key) => e.TryGetProperty(key, out var v) && double.TryParse(v.ToString(), CultureInfo.InvariantCulture, out var n) ? n : 0;
     private static long L(JsonElement e, string key) => e.TryGetProperty(key, out var v) && long.TryParse(v.ToString(), CultureInfo.InvariantCulture, out var n) ? n : 0;
+    private static string Clip(string value, int maxLength) => value.Length <= maxLength ? value : value[..maxLength];
 }
 
 static class TechnicalAnalysis
@@ -558,23 +565,34 @@ static class TechnicalAnalysis
 
 sealed class BotStore
 {
+    private const int MaxHistoryRecords = 2_000;
+    private const long MaxHistoryBytes = 16 * 1024 * 1024;
     private readonly object _gate = new();
+    private readonly ILogger<BotStore> _logger;
     private readonly Dictionary<string, MarketView> _markets = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _cooldowns = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _historyPath = Path.Combine(AppContext.BaseDirectory, "signal-history.json");
     public DateTimeOffset LastUpdate { get; private set; } = DateTimeOffset.UtcNow;
-    public BotStore()
+    public BotStore(ILogger<BotStore> logger)
     {
+        _logger = logger;
         if (!File.Exists(_historyPath)) return;
         try
         {
-            foreach (var s in JsonSerializer.Deserialize<List<SignalRecord>>(File.ReadAllText(_historyPath)) ?? [])
+            var file = new FileInfo(_historyPath);
+            if (file.Length > MaxHistoryBytes)
+            {
+                _logger.LogWarning("Signal history exceeds {MaxBytes} bytes; it was not loaded to protect memory", MaxHistoryBytes);
+                return;
+            }
+            var history = JsonSerializer.Deserialize<List<SignalRecord>>(File.ReadAllText(_historyPath)) ?? [];
+            foreach (var s in history.OrderBy(s => s.CreatedAt).TakeLast(MaxHistoryRecords))
             {
                 GetMarket(s.Coin, s.Dex).Signals.Add(s);
                 if (s.ClosedAt is { } closed && closed.AddHours(24) > DateTimeOffset.UtcNow) _cooldowns[s.Coin] = closed.AddHours(24);
             }
         }
-        catch { }
+        catch (Exception ex) { _logger.LogWarning(ex, "Could not load signal history"); }
     }
     public void EnsureMarket(MarketConfig market) { lock (_gate) GetMarket(market.Coin, market.Dex).TradingViewSymbol = market.TradingViewSymbol; }
     public void SetStatus(MarketConfig market, string reason) { lock (_gate) { var m = GetMarket(market.Coin, market.Dex); m.Reason = reason; m.UpdatedAt = DateTimeOffset.UtcNow; LastUpdate = m.UpdatedAt; } }
@@ -585,11 +603,41 @@ sealed class BotStore
     public SignalRecord? GetOpenSignal(string coin) { lock (_gate) return _markets.Values.SelectMany(m => m.Signals).LastOrDefault(s => s.Coin == coin && s.Status == "ACTIVE"); }
     public bool IsCoolingDown(string coin, DateTimeOffset now) { lock (_gate) return _cooldowns.TryGetValue(coin, out var until) && now < until; }
     public void AddSignal(SignalRecord signal, List<Candle> candles, Dictionary<string, TechnicalSnapshot> technicals, MarketData data, NewsView news, string reason)
-    { lock (_gate) { var m = GetMarket(signal.Coin, signal.Dex); m.Signals.Add(signal); m.Candles = candles; m.Technicals = technicals; m.MarketData = data; m.News = news; m.Reason = reason; m.UpdatedAt = DateTimeOffset.UtcNow; LastUpdate = m.UpdatedAt; Save(); } }
+    { lock (_gate) { var m = GetMarket(signal.Coin, signal.Dex); m.Signals.Add(signal); m.Candles = candles; m.Technicals = technicals; m.MarketData = data; m.News = news; m.Reason = reason; m.UpdatedAt = DateTimeOffset.UtcNow; LastUpdate = m.UpdatedAt; PruneHistory(); Save(); } }
     public void CloseSignal(string id, string result, double price, DateTimeOffset at)
-    { lock (_gate) { foreach (var m in _markets.Values) { var i = m.Signals.FindIndex(s => s.Id == id && s.Status == "ACTIVE"); if (i < 0) continue; m.Signals[i] = m.Signals[i] with { Status = result, ExitPrice = price, ClosedAt = at }; _cooldowns[m.Coin] = at.AddHours(24); Save(); break; } } }
+    { lock (_gate) { foreach (var m in _markets.Values) { var i = m.Signals.FindIndex(s => s.Id == id && s.Status == "ACTIVE"); if (i < 0) continue; m.Signals[i] = m.Signals[i] with { Status = result, ExitPrice = price, ClosedAt = at }; _cooldowns[m.Coin] = at.AddHours(24); PruneHistory(); Save(); break; } } }
     private MarketView GetMarket(string coin, string dex) { if (!_markets.TryGetValue(coin, out var m)) _markets[coin] = m = new MarketView(coin, dex); return m; }
-    private void Save() { try { File.WriteAllText(_historyPath, JsonSerializer.Serialize(_markets.Values.SelectMany(m => m.Signals).ToList())); } catch { } }
+    private void PruneHistory()
+    {
+        var keep = _markets.Values.SelectMany(m => m.Signals).OrderByDescending(s => s.CreatedAt)
+            .Take(MaxHistoryRecords).Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var market in _markets.Values) market.Signals.RemoveAll(s => !keep.Contains(s.Id));
+    }
+    private void Save()
+    {
+        try
+        {
+            var history = _markets.Values.SelectMany(m => m.Signals).OrderBy(s => s.CreatedAt).ToList();
+            var json = JsonSerializer.Serialize(history);
+            while (System.Text.Encoding.UTF8.GetByteCount(json) > MaxHistoryBytes && history.Count > 1)
+            {
+                var keepCount = Math.Max(1, history.Count * 3 / 4);
+                history = history.TakeLast(keepCount).ToList();
+                json = JsonSerializer.Serialize(history);
+            }
+            var bytes = System.Text.Encoding.UTF8.GetBytes(json);
+            if (bytes.LongLength > MaxHistoryBytes)
+                throw new InvalidDataException("A single signal record exceeds the signal history size limit");
+
+            var retainedIds = history.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+            foreach (var market in _markets.Values) market.Signals.RemoveAll(s => !retainedIds.Contains(s.Id));
+
+            var tempPath = _historyPath + ".tmp";
+            File.WriteAllBytes(tempPath, bytes);
+            File.Move(tempPath, _historyPath, true);
+        }
+        catch (Exception ex) { _logger.LogError(ex, "Could not save signal history"); }
+    }
     private static MarketView Clone(MarketView m) => m with { Candles = m.Candles.ToList(), Signals = m.Signals.ToList() };
 }
 
