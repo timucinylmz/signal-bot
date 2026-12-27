@@ -74,3 +74,4 @@ Dosyalar `~/SignalBot` klasöründedir.
 - **Yenileme:** 7 günde bir; listeye giren ve çıkanlar mail ile bildirilir.
 - **Sonuçlar:** `~/SignalBot/whale-results.csv` (bildirim anındaki fiyatla takip getirisi). Durum: `~/SignalBot/whale-state.json`.
 - Geçmiş başarı geleceği göstermez. Adaylar yalnızca liderlik tablosunun ilk 300 hesabından gelir.
+- 90 günden önceden açılmış pozisyon kârları seçimde sayılmaz (zararlar sayılır). İşlem geçmişi tam okunamayan hesap alınmaz.

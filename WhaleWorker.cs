@@ -17,10 +17,13 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
     private readonly object _gate = new();
     private readonly Queue<(DateTime At, int Weight)> _spent = new();
     private WhaleState _state = new();
+    private DateTimeOffset _nextMailTry = DateTimeOffset.MinValue;
+    private int _mailFailures;
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         Load();
+        if (_state.RulesVersion < 2) { _state.RulesVersion = 2; _state.LastScan = DateTimeOffset.MinValue; } // re-select with corrected rules
         var seconds = int.TryParse(Environment.GetEnvironmentVariable("WHALE_POLL_SECONDS"), out var s) ? s : 60;
         Task scan = Task.CompletedTask;
         var retryScanAt = DateTimeOffset.MinValue;
@@ -94,12 +97,13 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
                 _state.Positions[key] = new WhalePosition { Size = size, Peak = Math.Abs(size), Baseline = size != 0 };
                 return;
             }
+            var alertsBefore = _state.Outbox.Count;
             var turned = p.Size != 0 && (size == 0 || Math.Sign(size) != Math.Sign(p.Size));
             if (turned)
             {
                 if (p.Alerted) AnnounceClose(address, coin, p);
                 _state.Positions[key] = p = new WhalePosition();
-                if (!listed) { _state.Positions.Remove(key); return; }
+                if (!listed) { _state.Positions.Remove(key); Save(); return; }
             }
             p.Size = size;
             p.Peak = Math.Max(p.Peak, Math.Abs(size));
@@ -114,6 +118,7 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
                 Queue($"[BALİNA{(experimental ? " - DENEYSEL" : "")}] {coin} {side} açtı",
                     $"Hesap: {address}\nVarlık: {coin}\nYön: {side}\nPozisyon: ${now.Value:N0}\nŞu anki fiyat: {price:G10}\n{Trend(coin)}\n{Stats(address, coin)}\nhttps://app.hyperliquid.xyz/explorer/address/{address}\n\nTeknik teyit uygulanmadı. Emir gönderilmedi; kayıp riski vardır.");
             }
+            if (_state.Outbox.Count != alertsBefore) Save();
         }
     }
 
@@ -136,7 +141,8 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
         catch (IOException ex) { logger.LogWarning(ex, "Could not write whale results"); }
     }
 
-    private double? PriceOf(string coin) => store.GetState().Markets.FirstOrDefault(m => m.Coin == coin)?.Price;
+    private double? PriceOf(string coin) => store.GetState().Markets.FirstOrDefault(m => string.Equals(m.Coin, coin, StringComparison.OrdinalIgnoreCase)) is
+        { Price: > 0, PriceSource: "Hyperliquid", PriceUpdatedAt: { } at } market && DateTimeOffset.UtcNow - at < TimeSpan.FromMinutes(2) ? market.Price : null;
 
     private string Trend(string coin)
     {
@@ -211,16 +217,21 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         long from = now - 90L * 86_400_000, split = now - 30L * 86_400_000;
         var fills = new List<JsonElement>(); var seen = new HashSet<string>(); var result = new List<(WhaleAccount, bool, bool, bool)>();
-        for (var page = 0; page < 5; page++)
+        var complete = false;
+        for (var page = 0; page < 12 && !complete; page++)
         {
             using var doc = await PostAsync(new { type = "userFillsByTime", user = address, startTime = from, aggregateByTime = true }, ct, throttle: true);
             var batch = doc.RootElement.EnumerateArray().Select(e => e.Clone()).ToList();
-            foreach (var f in batch) if (seen.Add($"{f.GetProperty("coin").GetString()}|{D(f, "tid")}|{D(f, "time")}|{D(f, "oid")}")) fills.Add(f);
-            if (batch.Count < 2000) break;
+            var countBefore = fills.Count;
+            foreach (var f in batch) if (seen.Add($"{Raw(f, "coin")}|{Raw(f, "tid")}|{Raw(f, "time")}|{Raw(f, "oid")}")) fills.Add(f);
+            // aggregated pages can be shorter than 2000 although more fills exist
+            if (fills.Count == countBefore) { complete = true; break; }
             var last = (long)batch.Max(f => D(f, "time"));
-            if (page == 0 && last - (long)batch.Min(f => D(f, "time")) < 5L * 86_400_000) return result; // bot or market maker
+            if (page == 0 && batch.Count >= 1900 && last - (long)batch.Min(f => D(f, "time")) < 5L * 86_400_000) return result; // bot or market maker
             from = last;
         }
+        if (!complete) return result; // recent fills may be missing
+        var states = new Dictionary<string, JsonElement>();
         foreach (var coin in Coins)
         {
             var trips = new List<(double Pnl, double Hold, double End, double Notional)>();
@@ -230,9 +241,9 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
                 double size = D(f, "sz"), price = D(f, "px"), before = D(f, "startPosition"), time = D(f, "time");
                 var after = before + (f.GetProperty("side").GetString() == "B" ? size : -size);
                 var gain = D(f, "closedPnl") - D(f, "fee");
-                net += gain; if (time < split) first += gain; else recent += gain;
                 var eps = Math.Max(1e-9, size * 1e-6);
                 if (Math.Abs(before) <= eps) { open = true; start = time; pnl = 0; notional = 0; }
+                if (open || gain < 0) { net += gain; if (time < split) first += gain; else recent += gain; }
                 if (!open) continue;
                 pnl += gain; notional = Math.Max(notional, Math.Max(Math.Abs(before), Math.Abs(after)) * price);
                 var flipped = before * after < 0 && Math.Abs(after) > eps;
@@ -251,8 +262,12 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
             var stay = biggest <= 0.75 && drawdown <= net && hold >= 0.5 && trips.Max(t => t.Notional) >= MinNotional;
             if (!stay) continue;
             var dex = DexOf(coin);
-            using var state = await PostAsync(new { type = "clearinghouseState", user = address, dex }, ct, throttle: true);
-            var open_loss = state.RootElement.GetProperty("assetPositions").EnumerateArray().Select(x => x.GetProperty("position"))
+            if (!states.TryGetValue(dex, out var state))
+            {
+                using var doc = await PostAsync(new { type = "clearinghouseState", user = address, dex }, ct, throttle: true);
+                states[dex] = state = doc.RootElement.Clone();
+            }
+            var open_loss = state.GetProperty("assetPositions").EnumerateArray().Select(x => x.GetProperty("position"))
                 .Where(x => x.GetProperty("coin").GetString() == coin).Sum(x => D(x, "unrealizedPnl"));
             if (open_loss < -0.5 * net) continue;
             var fallback = trips.Count >= 10 && net >= MinNet && first > 0 && recent > 0 && hold >= 1;
@@ -287,11 +302,13 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
         var email = config.Email;
         if (string.IsNullOrWhiteSpace(password) || string.IsNullOrWhiteSpace(email.From) || string.IsNullOrWhiteSpace(email.To)) return;
         List<WhaleMail> pending;
+        if (DateTimeOffset.UtcNow < _nextMailTry || email.From.Contains("example.com", StringComparison.OrdinalIgnoreCase)) return;
         lock (_gate) pending = _state.Outbox.ToList();
         foreach (var mail in pending)
         {
             var done = DateTimeOffset.UtcNow - mail.CreatedAt > TimeSpan.FromHours(6);
-            if (!done)
+            if (done) logger.LogError("Giving up on whale e-mail after 6 hours: {Subject}", mail.Subject);
+            else
             {
                 try
                 {
@@ -301,8 +318,12 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
                     using var smtp = new SmtpClient(email.Host, email.Port) { EnableSsl = email.EnableSsl, Credentials = new NetworkCredential(email.From, password) };
                     await smtp.SendMailAsync(message, timeout.Token);
                     done = true;
+                    _mailFailures = 0;
                 }
-                catch (Exception ex) when (!ct.IsCancellationRequested) { logger.LogWarning(ex, "Whale e-mail failed, will retry"); return; }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { logger.LogWarning(ex, "Whale e-mail failed, will retry");
+                    _nextMailTry = DateTimeOffset.UtcNow.AddMinutes(Math.Min(++_mailFailures * 2, 30));
+                    return;
+                }
             }
             lock (_gate) { _state.Outbox.Remove(mail); Save(); }
         }
@@ -314,7 +335,9 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
         {
             if (File.Exists(StatePath)) { _state = JsonSerializer.Deserialize<WhaleState>(File.ReadAllText(StatePath)) ?? Seed(); return; }
         }
-        catch (Exception ex) when (ex is IOException or JsonException) { logger.LogWarning(ex, "Could not read whale state; starting from the initial list"); }
+        catch (Exception ex) when (ex is IOException or JsonException) { logger.LogWarning(ex, "Could not read whale state; starting from the initial list");
+            try { File.Move(StatePath, StatePath + $".corrupt-{DateTime.UtcNow:yyyyMMddHHmmss}"); } catch (IOException) { }
+        }
         _state = Seed();
     }
 
@@ -341,6 +364,7 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
         catch (IOException ex) { logger.LogWarning(ex, "Could not save whale state"); }
     }
 
+    private static string Raw(JsonElement e, string key) => e.TryGetProperty(key, out var v) ? v.ToString() : "";
     private static string Key(string address, string coin) => $"{address}|{coin}";
     private static string DexOf(string coin) => coin.Contains(':') ? coin.Split(':')[0] : "";
     private static double D(JsonElement e, string key) => e.TryGetProperty(key, out var v) && double.TryParse(v.ToString(), NumberStyles.Float, Inv, out var n) ? n : 0;
@@ -356,6 +380,7 @@ sealed class WhalePosition
 sealed class WhaleState
 {
     public DateTimeOffset LastScan { get; set; }
+    public int RulesVersion { get; set; }
     public List<WhaleAccount> Accounts { get; set; } = [];
     public Dictionary<string, WhalePosition> Positions { get; set; } = new();
     public List<WhaleMail> Outbox { get; set; } = [];

@@ -199,7 +199,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         response.EnsureSuccessStatusCode();
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
         return doc.RootElement.EnumerateArray().Select(e => new Candle(N(e, "o"), N(e, "h"), N(e, "l"), N(e, "c"), N(e, "v"), L(e, "T")))
-            .Where(c => c.Close > 0 && c.EndMs <= now.ToUnixTimeMilliseconds()).OrderBy(c => c.EndMs).ToList();
+            .Where(c => c.Close > 0 && c.High > 0 && c.Low > 0 && c.EndMs <= now.ToUnixTimeMilliseconds()).DistinctBy(c => c.EndMs).OrderBy(c => c.EndMs).ToList();
     }
 
     private async Task<List<Candle>> GetBinanceCandlesAsync(MarketConfig market, string interval, DateTimeOffset now, int historyDays, CancellationToken ct)
@@ -560,7 +560,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
                     if (!stopHit && !targetHit) { _checkedUntil[signal.Id] = L(c, "t"); continue; }
                     var result = stopHit && targetHit ? "STOP (intrabar ambiguity)" : stopHit ? "STOP" : "TARGET";
                     // a candle that opens beyond the stop fills at the open (gap)
-                    var exit = !stopHit ? signal.Target : isLong ? Math.Min(signal.Stop, open) : Math.Max(signal.Stop, open);
+                    var exit = !stopHit ? signal.Target : open <= 0 ? signal.Stop : isLong ? Math.Min(signal.Stop, open) : Math.Max(signal.Stop, open);
                     var at = DateTimeOffset.FromUnixTimeMilliseconds(Math.Min(L(c, "T"), now.ToUnixTimeMilliseconds()));
                     store.CloseSignal(signal.Id, result, exit, at);
                     logger.LogInformation("Signal {SignalId} closed as {Result}", signal.Id, result);
@@ -654,7 +654,11 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
     private static List<PendingEmail> LoadOutbox()
     {
         try { return File.Exists(OutboxPath) ? JsonSerializer.Deserialize<List<PendingEmail>>(File.ReadAllText(OutboxPath)) ?? [] : []; }
-        catch (Exception ex) when (ex is IOException or JsonException) { return []; }
+        catch (Exception ex) when (ex is IOException or JsonException)
+        {
+            try { File.Move(OutboxPath, OutboxPath + $".corrupt-{DateTime.UtcNow:yyyyMMddHHmmss}"); } catch (IOException) { }
+            return [];
+        }
     }
 
     private void SaveOutbox()
@@ -801,7 +805,8 @@ sealed class BotStore
             var file = new FileInfo(_historyPath);
             if (file.Length > MaxHistoryBytes)
             {
-                _logger.LogWarning("Signal history exceeds {MaxBytes} bytes; it was not loaded to protect memory", MaxHistoryBytes);
+                _logger.LogWarning("Signal history exceeds {MaxBytes} bytes; it was set aside, not loaded", MaxHistoryBytes);
+                File.Move(_historyPath, _historyPath + $".oversize-{DateTime.UtcNow:yyyyMMddHHmmss}");
                 return;
             }
             var history = JsonSerializer.Deserialize<List<SignalRecord>>(File.ReadAllText(_historyPath)) ?? [];
@@ -837,6 +842,7 @@ sealed class BotStore
             if (File.Exists(_resultsPath) && File.ReadLines(_resultsPath).FirstOrDefault() != header)
                 File.Move(_resultsPath, _resultsPath + $".old-{DateTime.UtcNow:yyyyMMddHHmmss}");
             if (!File.Exists(_resultsPath)) File.WriteAllText(_resultsPath, header + "\n");
+            if (File.ReadLines(_resultsPath).Any(line => line.EndsWith("," + s.Id, StringComparison.Ordinal))) return;
             File.AppendAllText(_resultsPath, string.Join(",", s.CreatedAt.ToString("u"), s.ClosedAt?.ToString("u"), s.Coin, s.Direction, s.Strategy,
                 F(s.Entry), F(s.Stop), F(s.Target), F(s.ExitPrice ?? 0), Q(s.Status), r.ToString("F3", CultureInfo.InvariantCulture), s.NewsScore, Q(s.TraderNote), (risk > 0 ? r - 0.0011 * s.Entry / risk : 0).ToString("F3", CultureInfo.InvariantCulture), s.Id) + "\n");
         }
