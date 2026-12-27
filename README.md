@@ -1,6 +1,10 @@
 # Hyperliquid Signal Bot
 
-.NET 10 üzerinde çalışan, halka açık piyasa ve haber verisi okuyup sinyal e-postası gönderen bot ve yerel izleme paneli. Emir imzalamaz ve göndermez.
+Halka açık piyasa ve haber verisini okuyup sinyal e-postası gönderen bot ve yerel izleme paneli (.NET 10). Emir imzalamaz ve göndermez.
+
+## Marketler
+
+BTC, ETH, `xyz:NVDA`, `xyz:MSFT`, `xyz:GOLD`, `xyz:ANT` (örnek ayar dosyasındaki liste). `appsettings.json` içindeki `Markets` bölümünden değiştirilir.
 
 ## macOS kurulumu
 
@@ -11,17 +15,26 @@ bash setup-email-mac.sh        # adresleri sorar, parolayı Anahtar Zinciri'ne k
 bash install-mac-autostart.sh  # derler, ~/SignalBot klasörüne kurar, oturum açılışında başlatır
 ```
 
-Panel: `http://127.0.0.1:5080`. Kod veya ayar değişince `install-mac-autostart.sh` tekrar çalıştırılır. Mac uyurken tarama ve stop/hedef takibi yapılmaz.
+Panel: `http://127.0.0.1:5080`. Proje klasöründeki kod veya `appsettings.json` değişince `install-mac-autostart.sh` tekrar çalıştırılır.
 
 ```bash
-tail -n 30 ~/SignalBot/logs/bot-runtime.log                 # kayıtlar
-launchctl bootout gui/$(id -u)/com.signalbot                # durdur (sonraki oturumda yine başlar)
-rm ~/Library/LaunchAgents/com.signalbot.plist               # otomatik başlatmayı kaldır
+tail -n 30 ~/SignalBot/logs/bot-runtime.log     # kayıtlar
+launchctl bootout gui/$(id -u)/com.signalbot    # durdur (sonraki oturumda yine başlar)
+rm ~/Library/LaunchAgents/com.signalbot.plist   # otomatik başlatmayı kaldır
 ```
 
 ## Windows
 
-`setup-email.cmd`, `run-bot.ps1` ve `install-startup-shortcut.ps1` Windows içindir.
+`setup-email.cmd` mail ayarını kaydeder, `run-bot.ps1` botu başlatır, `install-startup-shortcut.ps1` oturum açılışında başlatır. Son değişiklikler Windows üzerinde denenmemiştir.
+
+## Çalışma şekli
+
+- Her 15 dakikalık mum kapanışından kısa süre sonra kapanmış mumlar taranır (`ScanEveryMinutes`).
+- Her zaman diliminde en az 210 kapanmış mum gerekir (günlük mum istisnası aşağıda).
+- Giriş fiyatı, tarama anındaki güncel mark fiyatıdır.
+- Açık sinyallerin stop/hedefi yaklaşık dakikada bir Hyperliquid mumlarının en yüksek/en düşük değerinden kontrol edilir. Bot veya Mac kapalı kaldıysa açılınca aradaki mumlar da taranır (3 günden uzun aralıkta 15 dk mumlarla).
+- Aynı mumda hem stop hem hedef görülürse STOP sayılır. Mum stop seviyesinin ötesinde açılırsa çıkış fiyatı açılış fiyatıdır.
+- Mac uyurken yeni sinyal taraması yapılmaz ve mail gönderilmez.
 
 ## Strateji
 
@@ -29,18 +42,26 @@ rm ~/Library/LaunchAgents/com.signalbot.plist               # otomatik başlatma
 
 **`trend` (varsayılan, deneme aşamasında):** 4 saat ve 1 gün EMA20/50 aynı yönde; 15 dk MACD kesişimi son 4 kapanmış mum içinde; 15 dk fiyat/EMA ve RSI filtresi; stop 4 ATR, hedef 3R, bekleme 4 saat. Haber ve balina hesap akışı sinyali engellemez, yalnızca mailde ve kayıtta görünür.
 
-**`classic`:** 15 dk MACD kesişimi veya momentum devamı ya da aşırı alım/satım dönüşü (mum formasyonu, Fibonacci); en az bir üst zaman diliminden teyit; haber filtresi ve balina hesap akışı teyidi zorunlu.
+**Yeni listelenen marketler:** 210 günlük mum yoksa (ör. `xyz:ANT`) `trend` modu günlük teyidi atlar ve sinyali "DENEYSEL" olarak işaretler (`trend-short`). Yaklaşık 7 haftalık veriyle denendi; kanıt sayılmaz.
 
-İki modda da hacim, mark-oracle farkı ve ATR stop mesafesi filtreleri uygulanır.
+**`classic`:** 15 dk MACD kesişimi veya momentum devamı ya da aşırı alım/satım dönüşü (mum formasyonu, Fibonacci); en az bir üst zaman diliminden teyit; haber filtresi ve balina hesap akışı teyidi zorunlu. Stop 1,5 ATR, hedef 2R, bekleme 24 saat.
 
-## Kayıtlar ve sınırlar
+İki modda da hacim, mark-oracle farkı ve en fazla %4 stop mesafesi filtreleri uygulanır.
 
-- Kapanan sinyaller `~/SignalBot/signal-results.csv` dosyasına yazılır (komisyon hariç).
+## Kayıtlar
+
+Dosyalar `~/SignalBot` klasöründedir.
+
+- `signal-results.csv`: kapanan sinyaller. `r_before_costs` maliyetsiz, `r_after_costs` %0,11 komisyon ve kayma varsayımı düşülmüş sonuçtur (funding hariç).
+- `signal-history.json`: son 2.000 sinyal.
+- `logs/bot-runtime.log`: 5 MB'da döndürülür.
 - Gönderilemeyen e-postalar 6 saat boyunca tekrar denenir.
-- `trend` stratejisinin geçmiş veride kanıtlanmış bir üstünlüğü yoktur. Sinyaller varsayımsaldır; ücret, kayma, funding ve fiyat boşlukları modellenmez.
-- Binance Spot yedeği yalnızca BTC ve ETH içindir; perp fiyatından sapabilir.
-- `appsettings.json`, parola, kayıtlar ve sinyal geçmişi Git dışında tutulur.
 
-## Yeni listelenen marketler
+`appsettings.json`, parola, kayıtlar ve sinyal geçmişi Git'e eklenmez.
 
-210 gunluk mum yoksa (or. `xyz:ANT`) `trend` modu gunluk teyidi atlar ve sinyali "DENEYSEL" olarak isaretler (`trend-short`). Yaklasik 7 haftalik veriyle denendi; kanit sayilmaz.
+## Sınırlar
+
+- `trend` stratejisinin kanıtlanmış bir üstünlüğü yoktur; sinyaller birer varsayımdır ve kayıp riski vardır.
+- CSV sonuçları gerçek emir gerçekleşmesini göstermez; maili görüp işlem açana kadar fiyat değişebilir.
+- Hyperliquid erişilemezse BTC ve ETH için Binance Spot yedeği kullanılır; perp fiyatından sapabilir. Stop/hedef kontrolü Hyperliquid dönene kadar bekler.
+- Haber puanı basit bir kelime sayımıdır.
