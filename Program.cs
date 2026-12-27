@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Net.Mail;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 
@@ -66,6 +67,8 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
     private DateTimeOffset _leadersLoadedAt = DateTimeOffset.MinValue;
     private readonly Dictionary<string, (DateTimeOffset At, List<LeaderAccount> Accounts)> _whaleAccountsByMarket = new(StringComparer.OrdinalIgnoreCase);
     private DateTimeOffset _lastScan = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastExitCheck = DateTimeOffset.MinValue;
+    private readonly Dictionary<string, long> _checkedUntil = new();
     private DateTimeOffset _lastPricePoll = DateTimeOffset.MinValue;
     private DateTimeOffset _hyperliquidRetryAfter = DateTimeOffset.MinValue;
     private readonly List<PendingEmail> _outbox = LoadOutbox();
@@ -75,6 +78,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("HyperliquidSignalBot/0.2 read-only");
         logger.LogInformation("Read-only signal bot started; dashboard http://127.0.0.1:{Port}", config.WebPort);
         foreach (var market in config.Markets) store.EnsureMarket(market);
+        var mailLoop = EmailLoopAsync(stoppingToken);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -85,7 +89,8 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
                     await UpdatePricesAsync(stoppingToken);
                     _lastPricePoll = now;
                 }
-                if (now - _lastScan >= TimeSpan.FromMinutes(Math.Clamp(config.ScanEveryMinutes, 5, 1440)))
+                var bucketSeconds = Math.Clamp(config.ScanEveryMinutes, 5, 1440) * 60L;
+                if ((now.ToUnixTimeSeconds() - 15) / bucketSeconds != (_lastScan.ToUnixTimeSeconds() - 15) / bucketSeconds)
                 {
                     foreach (var market in config.Markets)
                     {
@@ -95,11 +100,21 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
                     }
                     _lastScan = now;
                 }
-                await FlushEmailOutboxAsync(stoppingToken);
                 await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex) { logger.LogError(ex, "Worker iteration failed"); await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken); }
+        }
+        await mailLoop;
+    }
+
+    private async Task EmailLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try { await FlushEmailOutboxAsync(ct); await Task.Delay(TimeSpan.FromSeconds(2), ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex) { logger.LogError(ex, "E-mail loop failed"); try { await Task.Delay(TimeSpan.FromSeconds(30), ct); } catch (OperationCanceledException) { break; } }
         }
     }
 
@@ -258,7 +273,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         }
         if (!usedBinance) _binanceFallbackMarkets.Remove(market.Coin);
         var technicals = candlesByInterval.ToDictionary(kv => kv.Key, kv => TechnicalAnalysis.Calculate(kv.Value), StringComparer.OrdinalIgnoreCase);
-        var chartCandles = candlesByInterval[config.ChartInterval].TakeLast(900).ToList();
+        var chartCandles = candlesByInterval.GetValueOrDefault(config.ChartInterval, candlesByInterval["15m"]).TakeLast(900).ToList();
 
         MarketData marketData;
         if (usedBinance)
@@ -278,7 +293,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             marketData = new MarketData(N(ctx, "markPx"), N(ctx, "oraclePx"), N(ctx, "funding"), N(ctx, "premium"), N(ctx, "dayNtlVlm"), "Hyperliquid");
         }
         catch (Exception ex) when (!string.IsNullOrWhiteSpace(market.BinanceSymbol) && ex is (HttpRequestException or TaskCanceledException))
-        { _hyperliquidRetryAfter = DateTimeOffset.UtcNow.AddMinutes(5); _binanceFallbackMarkets.Add(market.Coin); marketData = await GetBinanceMarketDataAsync(market, ct); await UpdateBinancePriceAsync(market, ct); logger.LogWarning("Using Binance spot stats for {Coin}: {Reason}", market.Coin, ex.Message); }
+        { _hyperliquidRetryAfter = DateTimeOffset.UtcNow.AddMinutes(5); _binanceFallbackMarkets.Add(market.Coin); usedBinance = true; marketData = await GetBinanceMarketDataAsync(market, ct); await UpdateBinancePriceAsync(market, ct); logger.LogWarning("Using Binance spot stats for {Coin}: {Reason}", market.Coin, ex.Message); }
         var news = await ReadNewsAsync(market, ct);
         var open = store.GetOpenSignal(market.Coin);
         var reason = Explain(technicals, marketData, news);
@@ -317,10 +332,14 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             : $"{reason}; son {config.TraderFillLookbackMinutes} dk trader açılışları {traderNote}";
         store.SetStatus(market, reason);
         var trigger = technicals["15m"];
-        var last = trigger.Close;
+        var last = marketData.Mark > 0 ? marketData.Mark : trigger.Close; // price available when the signal is sent
         var rewardRatio = trend ? config.TrendRiskRewardRatio : config.RiskRewardRatio;
         var risk = trigger.Atr * (trend ? config.TrendStopAtrMultiple : config.StopAtrMultiple);
-        if (risk <= 0 || risk / last > config.MaxStopDistancePct) return;
+        if (risk <= 0 || risk / last > config.MaxStopDistancePct)
+        {
+            store.SetStatus(market, $"{direction} adayı atlandı: stop mesafesi %{risk / last * 100:F1}, sınır %{config.MaxStopDistancePct * 100:F1}.");
+            return;
+        }
         var stop = direction == "LONG" ? last - risk : last + risk;
         var target = direction == "LONG" ? last + risk * rewardRatio : last - risk * rewardRatio;
         var signal = new SignalRecord(Guid.NewGuid().ToString("N"), market.Coin, market.Dex, direction, last, stop, target,
@@ -513,26 +532,43 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         fillCoin.EndsWith($":{configuredCoin}", StringComparison.OrdinalIgnoreCase) ||
         configuredCoin.EndsWith($":{fillCoin}", StringComparison.OrdinalIgnoreCase);
 
+    // Stop/target are checked against Hyperliquid candle highs/lows, so wicks and downtime are not missed.
     private async Task UpdateOpenSignalsAsync(CancellationToken ct)
     {
-        var state = store.GetState();
-        foreach (var view in state.Markets)
+        var now = DateTimeOffset.UtcNow;
+        if (now - _lastExitCheck < TimeSpan.FromSeconds(60) || now < _hyperliquidRetryAfter) return;
+        _lastExitCheck = now;
+        foreach (var signal in store.GetState().Markets.SelectMany(m => m.Signals).Where(s => s.Status == "ACTIVE").ToList())
         {
-            var price = view.Price;
-            if (price is null) continue;
-            foreach (var signal in view.Signals.Where(s => s.Status == "ACTIVE"))
+            var from = _checkedUntil.TryGetValue(signal.Id, out var t) ? t : signal.CreatedAt.ToUnixTimeMilliseconds();
+            var interval = now.ToUnixTimeMilliseconds() - from < TimeSpan.FromDays(3).TotalMilliseconds ? "1m" : "15m";
+            try
             {
-                var targetHit = signal.Direction == "LONG" ? price >= signal.Target : price <= signal.Target;
-                var stopHit = signal.Direction == "LONG" ? price <= signal.Stop : price >= signal.Stop;
-                if (targetHit || stopHit)
+                var request = new { type = "candleSnapshot", req = new { coin = signal.Coin, interval, startTime = from, endTime = now.ToUnixTimeMilliseconds() } };
+                using var response = await _http.PostAsJsonAsync(config.HyperliquidInfoUrl, request, ct);
+                response.EnsureSuccessStatusCode();
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                var isLong = signal.Direction == "LONG";
+                // only candles that opened after the signal
+                foreach (var c in doc.RootElement.EnumerateArray().Where(e => L(e, "t") >= signal.CreatedAt.ToUnixTimeMilliseconds()).OrderBy(e => L(e, "t")))
                 {
-                    var result = targetHit && stopHit ? "STOP (intrabar ambiguity)" : targetHit ? "TARGET" : "STOP";
-                    store.CloseSignal(signal.Id, result, price.Value, DateTimeOffset.UtcNow);
+                    double open = N(c, "o"), high = N(c, "h"), low = N(c, "l");
+                    if (high <= 0 || low <= 0) continue;
+                    var stopHit = isLong ? low <= signal.Stop : high >= signal.Stop;
+                    var targetHit = isLong ? high >= signal.Target : low <= signal.Target;
+                    if (!stopHit && !targetHit) { _checkedUntil[signal.Id] = L(c, "t"); continue; }
+                    var result = stopHit && targetHit ? "STOP (intrabar ambiguity)" : stopHit ? "STOP" : "TARGET";
+                    // a candle that opens beyond the stop fills at the open (gap)
+                    var exit = !stopHit ? signal.Target : isLong ? Math.Min(signal.Stop, open) : Math.Max(signal.Stop, open);
+                    var at = DateTimeOffset.FromUnixTimeMilliseconds(Math.Min(L(c, "T"), now.ToUnixTimeMilliseconds()));
+                    store.CloseSignal(signal.Id, result, exit, at);
                     logger.LogInformation("Signal {SignalId} closed as {Result}", signal.Id, result);
+                    break;
                 }
             }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException && !ct.IsCancellationRequested)
+            { logger.LogWarning("Exit check failed for {Coin}, will retry: {Reason}", signal.Coin, ex.Message); }
         }
-        await Task.CompletedTask;
     }
 
     private async Task<NewsView> ReadNewsAsync(MarketConfig market, CancellationToken ct)
@@ -543,12 +579,12 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             using var response = await _http.GetAsync(url, ct); response.EnsureSuccessStatusCode();
             var doc = XDocument.Parse(await response.Content.ReadAsStringAsync(ct));
             var rows = doc.Descendants("item").Select(x => new NewsHeadline(Clip((string?)x.Element("title") ?? "", 512),
-                Clip((string?)x.Element("source") ?? "News RSS", 200), DateTimeOffset.TryParse((string?)x.Element("pubDate"), out var date) ? date : DateTimeOffset.UtcNow))
+                Clip((string?)x.Element("source") ?? "News RSS", 200), DateTimeOffset.TryParse((string?)x.Element("pubDate"), CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ? date : DateTimeOffset.UtcNow))
                 .Where(x => x.Date >= DateTimeOffset.UtcNow.AddHours(-config.NewsLookbackHours)).OrderByDescending(x => x.Date).Take(8).ToList();
             var text = string.Join(" ", rows.Select(x => x.Title)).ToLowerInvariant();
             var negatives = new[] { "hack", "exploit", "fraud", "bankruptcy", "lawsuit", "probe", "ban", "misses estimates", "cuts guidance", "outflows", "suspends" };
             var positives = new[] { "approved", "approval", "beats estimates", "raises guidance", "upgrade", "inflows", "record revenue" };
-            var score = positives.Count(k => text.Contains(k)) - negatives.Count(k => text.Contains(k));
+            var score = positives.Count(k => Regex.IsMatch(text, $@"\b{k}\b")) - negatives.Count(k => Regex.IsMatch(text, $@"\b{k}\b"));
             return new NewsView(Math.Clamp(score, -2, 2), rows, null);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or XmlException)
@@ -566,19 +602,19 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
                    $"RSI: {signal.Rsi:F1}; EMA20/50: {signal.Ema20:G10}/{signal.Ema50:G10}; MACD/signal: {signal.Macd:G10}/{signal.MacdSignal:G10}\n" +
                    $"Data source: {market.Source}; mark: {market.Mark:G10}; oracle: {market.Oracle:G10}; funding: {market.Funding:P5}; premium: {market.Premium:P4}\n" +
                    $"News score: {news.Score}\nTimeframe confluence: {timeframeSummary}\n{headlines}\n\nStrateji: {signal.Strategy}\nEmir gönderilmedi. Bu sinyal bir hipotezdir; kayıp riski vardır.";
-        _outbox.Add(new PendingEmail(subject, body, DateTimeOffset.UtcNow, 0, DateTimeOffset.MinValue));
-        SaveOutbox();
+        lock (_outbox) { _outbox.Add(new PendingEmail(subject, body, DateTimeOffset.UtcNow, 0, DateTimeOffset.MinValue)); SaveOutbox(); }
     }
 
     // Failed messages stay in the outbox and are retried for up to 6 hours.
     private async Task FlushEmailOutboxAsync(CancellationToken ct)
     {
-        if (_outbox.Count == 0 || !IsEmailReady(config.Email)) return;
+        if (!IsEmailReady(config.Email)) return;
         var now = DateTimeOffset.UtcNow;
-        for (var i = 0; i < _outbox.Count; i++)
+        List<PendingEmail> due;
+        lock (_outbox) due = _outbox.Where(m => now >= m.NextAttemptAt).ToList();
+        foreach (var mail in due)
         {
-            var mail = _outbox[i];
-            if (now < mail.NextAttemptAt) continue;
+            PendingEmail? retry = null;
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -588,23 +624,27 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
                 using var smtp = new SmtpClient(config.Email.Host, config.Email.Port) { EnableSsl = config.Email.EnableSsl, Credentials = new NetworkCredential(config.Email.From, password) };
                 await smtp.SendMailAsync(message, timeout.Token);
                 logger.LogInformation("E-mail sent: {Subject}", mail.Subject);
-                _outbox.RemoveAt(i--);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 if (now - mail.CreatedAt > TimeSpan.FromHours(6))
                 {
                     logger.LogError(ex, "Giving up on e-mail after 6 hours: {Subject}", mail.Subject);
-                    _outbox.RemoveAt(i--);
                 }
                 else
                 {
                     var attempts = mail.Attempts + 1;
-                    _outbox[i] = mail with { Attempts = attempts, NextAttemptAt = now.AddMinutes(Math.Min(attempts, 15)) };
+                    retry = mail with { Attempts = attempts, NextAttemptAt = now.AddMinutes(Math.Min(attempts, 15)) };
                     logger.LogWarning(ex, "E-mail failed (attempt {Attempt}), will retry: {Subject}", attempts, mail.Subject);
                 }
             }
-            SaveOutbox();
+            lock (_outbox)
+            {
+                var i = _outbox.IndexOf(mail);
+                if (i < 0) continue;
+                if (retry is null) _outbox.RemoveAt(i); else _outbox[i] = retry;
+                SaveOutbox();
+            }
         }
     }
 
@@ -618,7 +658,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
 
     private void SaveOutbox()
     {
-        try { File.WriteAllText(OutboxPath, JsonSerializer.Serialize(_outbox)); }
+        try { File.WriteAllText(OutboxPath + ".tmp", JsonSerializer.Serialize(_outbox)); File.Move(OutboxPath + ".tmp", OutboxPath, true); }
         catch (IOException ex) { logger.LogWarning(ex, "Could not save e-mail outbox"); }
     }
 
@@ -787,15 +827,17 @@ sealed class BotStore
     private void AppendResult(SignalRecord s)
     {
         static string F(double v) => v.ToString("G10", CultureInfo.InvariantCulture);
-        static string Q(string v) => "\"" + v.Replace("\"", "\"\"") + "\"";
+        static string Q(string v) => "\"" + v.Replace("\r", " ").Replace("\n", " ").Replace("\"", "\"\"") + "\"";
         var risk = Math.Abs(s.Entry - s.Stop);
         var r = risk > 0 && s.ExitPrice is { } exit ? (exit - s.Entry) * (s.Direction == "LONG" ? 1 : -1) / risk : 0;
         try
         {
-            if (!File.Exists(_resultsPath))
-                File.WriteAllText(_resultsPath, "opened_utc,closed_utc,coin,direction,strategy,entry,stop,target,exit,result,r_before_costs,news_score,trader_flow\n");
+            const string header = "opened_utc,closed_utc,coin,direction,strategy,entry,stop,target,exit,result,r_before_costs,news_score,trader_flow,r_after_costs,signal_id";
+            if (File.Exists(_resultsPath) && File.ReadLines(_resultsPath).FirstOrDefault() != header)
+                File.Move(_resultsPath, _resultsPath + $".old-{DateTime.UtcNow:yyyyMMddHHmmss}");
+            if (!File.Exists(_resultsPath)) File.WriteAllText(_resultsPath, header + "\n");
             File.AppendAllText(_resultsPath, string.Join(",", s.CreatedAt.ToString("u"), s.ClosedAt?.ToString("u"), s.Coin, s.Direction, s.Strategy,
-                F(s.Entry), F(s.Stop), F(s.Target), F(s.ExitPrice ?? 0), Q(s.Status), r.ToString("F3", CultureInfo.InvariantCulture), s.NewsScore, Q(s.TraderNote)) + "\n");
+                F(s.Entry), F(s.Stop), F(s.Target), F(s.ExitPrice ?? 0), Q(s.Status), r.ToString("F3", CultureInfo.InvariantCulture), s.NewsScore, Q(s.TraderNote), (risk > 0 ? r - 0.0011 * s.Entry / risk : 0).ToString("F3", CultureInfo.InvariantCulture), s.Id) + "\n");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _logger.LogWarning(ex, "Could not write signal results"); }
     }
