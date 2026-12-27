@@ -21,6 +21,7 @@ builder.Logging.AddProvider(new RollingFileLoggerProvider(Path.Combine(Environme
 builder.Services.AddSingleton(config);
 builder.Services.AddSingleton<BotStore>();
 builder.Services.AddHostedService<BotWorker>();
+builder.Services.AddHostedService<WhaleWorker>();
 var app = builder.Build();
 app.Use(async (context, next) =>
 {

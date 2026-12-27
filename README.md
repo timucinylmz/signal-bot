@@ -65,3 +65,12 @@ Dosyalar `~/SignalBot` klasöründedir.
 - CSV sonuçları gerçek emir gerçekleşmesini göstermez; maili görüp işlem açana kadar fiyat değişebilir.
 - Hyperliquid erişilemezse BTC ve ETH için Binance Spot yedeği kullanılır; perp fiyatından sapabilir. Stop/hedef kontrolü Hyperliquid dönene kadar bekler.
 - Haber puanı basit bir kelime sayımıdır.
+
+## Balina takibi
+
+`WhaleWorker.cs`, altı varlıkta seçilmiş Hyperliquid hesaplarını dakikada bir izler ve `[BALİNA]` başlıklı mail gönderir: 50.000 $ üzeri pozisyon açılışı, yarıdan fazla azaltma, kapanış. İlk bakışta zaten açık olan pozisyonlar bildirilmez. Teknik teyit yoktur; 4 saatlik ve günlük trend yalnızca bilgi olarak yazılır.
+
+- **Seçim (90 gün, varlık başına):** en az 10 kapanmış pozisyon, en az 25.000 $ net kâr, ilk 60 ve son 30 gün kârlı, en büyük işlemin payı en fazla %50, ortanca tutma en az 1 saat. Varlık başına en fazla 5 hesap. Uygun hesap yoksa gevşek ölçütle en fazla 2 "DENEYSEL" hesap.
+- **Yenileme:** 7 günde bir; listeye giren ve çıkanlar mail ile bildirilir.
+- **Sonuçlar:** `~/SignalBot/whale-results.csv` (bildirim anındaki fiyatla takip getirisi). Durum: `~/SignalBot/whale-state.json`.
+- Geçmiş başarı geleceği göstermez. Adaylar yalnızca liderlik tablosunun ilk 300 hesabından gelir.
