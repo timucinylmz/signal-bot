@@ -215,6 +215,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         var intervals = config.ScanIntervals.Append(config.ChartInterval).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var candlesByInterval = new Dictionary<string, List<Candle>>(StringComparer.OrdinalIgnoreCase);
         var usedBinance = false;
+        var shortHistory = false; // newly listed market: not enough daily candles yet
         foreach (var interval in intervals)
         {
             var historyDays = interval switch { "15m" => 30, "1h" => 35, "4h" => 100, "1d" => 420, _ => 30 };
@@ -246,6 +247,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
                 _binanceFallbackMarkets.Add(market.Coin);
                 store.SetStatus(market, "Kaynak Binance Spot; Hyperliquid API erişilemiyor.");
             }
+            if (interval == "1d" && config.UseTrendStrategy && candles.Count < 210) { shortHistory = true; continue; }
             var maxAge = interval switch { "15m" => TimeSpan.FromMinutes(30), "1h" => TimeSpan.FromHours(2), "4h" => TimeSpan.FromHours(8), "1d" => TimeSpan.FromHours(48), _ => TimeSpan.FromHours(2) };
             if (candles.Count < 210 || candles[^1].EndMs < now.Subtract(maxAge).ToUnixTimeMilliseconds())
             {
@@ -311,7 +313,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             ? $"{traderFlow.Direction} ({traderFlow.LongAccounts} long / {traderFlow.ShortAccounts} short)"
             : $"teyit yok: {traderFlow.Message}";
         reason = trend
-            ? $"Trend stratejisi (4s-1g EMA20/50 + 15dk MACD); 15dk RSI {technicals["15m"].Rsi:F1}; kaynak {marketData.Source}; bilgi amaçlı: haber {news.Score}, trader {traderNote}"
+            ? $"{(shortHistory ? "DENEYSEL, kısa geçmiş (4s EMA20/50 + 15dk MACD)" : "Trend stratejisi (4s-1g EMA20/50 + 15dk MACD)")}; 15dk RSI {technicals["15m"].Rsi:F1}; kaynak {marketData.Source}; bilgi amaçlı: haber {news.Score}, trader {traderNote}"
             : $"{reason}; son {config.TraderFillLookbackMinutes} dk trader açılışları {traderNote}";
         store.SetStatus(market, reason);
         var trigger = technicals["15m"];
@@ -324,9 +326,9 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         var signal = new SignalRecord(Guid.NewGuid().ToString("N"), market.Coin, market.Dex, direction, last, stop, target,
             now, trigger.Rsi, trigger.Ema20, trigger.Ema50, trigger.Macd, trigger.MacdSignal,
             marketData.Mark, "ACTIVE", null, null, news.Headlines)
-        { Strategy = trend ? "trend" : "classic", TraderNote = traderNote, NewsScore = news.Score };
+        { Strategy = !trend ? "classic" : shortHistory ? "trend-short" : "trend", TraderNote = traderNote, NewsScore = news.Score };
         store.AddSignal(signal, chartCandles, technicals, marketData, news, reason);
-        if (IsEmailReady(config.Email)) QueueEmail($"[Perp sinyal] {market.Coin} {direction}", signal, marketData, news, reason);
+        if (IsEmailReady(config.Email)) QueueEmail($"[Perp sinyal{(shortHistory ? " - DENEYSEL" : "")}] {market.Coin} {direction}", signal, marketData, news, reason);
         else logger.LogWarning("Signal for {Coin} saved locally; email is not configured yet.", market.Coin);
         logger.LogInformation("Created {Direction} signal for {Coin} at {Entry}", direction, market.Coin, last);
     }
@@ -698,13 +700,14 @@ static class TechnicalAnalysis
     // Trend: 4h and 1d EMA20/50 agree; 15m MACD crossed within the last few closed candles.
     public static string? GetTrendSignal(Dictionary<string, TechnicalSnapshot> timeframes, BotConfig c, MarketData m)
     {
-        if (!timeframes.TryGetValue("15m", out var trigger) || !timeframes.TryGetValue("4h", out var h4) || !timeframes.TryGetValue("1d", out var d1)) return null;
+        if (!timeframes.TryGetValue("15m", out var trigger) || !timeframes.TryGetValue("4h", out var h4)) return null;
+        timeframes.TryGetValue("1d", out var d1); // missing for newly listed markets
         if (m.DayNotional < c.Min24hNotionalUsd || Math.Abs(m.Mark / Math.Max(m.Oracle, 1e-12) - 1) > c.MaxMarkOracleSpreadPct) return null;
         var window = Math.Clamp(c.TrendCrossWindow, 1, 20);
         var longCross = trigger.BarsSinceCrossUp < window && trigger.Histogram > 0 && trigger.Close > trigger.Ema50 && trigger.Ema20 > trigger.Ema50 && trigger.Rsi >= c.LongRsiMin && trigger.Rsi <= c.LongRsiMax;
         var shortCross = trigger.BarsSinceCrossDown < window && trigger.Histogram < 0 && trigger.Close < trigger.Ema50 && trigger.Ema20 < trigger.Ema50 && trigger.Rsi >= c.ShortRsiMin && trigger.Rsi <= c.ShortRsiMax;
-        if (longCross && h4.Ema20 > h4.Ema50 && d1.Ema20 > d1.Ema50) return "LONG";
-        if (shortCross && h4.Ema20 < h4.Ema50 && d1.Ema20 < d1.Ema50) return "SHORT";
+        if (longCross && h4.Ema20 > h4.Ema50 && (d1 is null || d1.Ema20 > d1.Ema50)) return "LONG";
+        if (shortCross && h4.Ema20 < h4.Ema50 && (d1 is null || d1.Ema20 < d1.Ema50)) return "SHORT";
         return null;
     }
 

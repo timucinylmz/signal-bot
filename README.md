@@ -40,3 +40,7 @@ rm ~/Library/LaunchAgents/com.signalbot.plist               # otomatik başlatma
 - `trend` stratejisinin geçmiş veride kanıtlanmış bir üstünlüğü yoktur. Sinyaller varsayımsaldır; ücret, kayma, funding ve fiyat boşlukları modellenmez.
 - Binance Spot yedeği yalnızca BTC ve ETH içindir; perp fiyatından sapabilir.
 - `appsettings.json`, parola, kayıtlar ve sinyal geçmişi Git dışında tutulur.
+
+## Yeni listelenen marketler
+
+210 gunluk mum yoksa (or. `xyz:ANT`) `trend` modu gunluk teyidi atlar ve sinyali "DENEYSEL" olarak isaretler (`trend-short`). Yaklasik 7 haftalik veriyle denendi; kanit sayilmaz.
