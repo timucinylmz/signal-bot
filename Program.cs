@@ -64,9 +64,11 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
     private readonly SemaphoreSlim _traderRequestSlots = new(4, 4);
     private List<LeaderAccount>? _leaderAccounts;
     private DateTimeOffset _leadersLoadedAt = DateTimeOffset.MinValue;
+    private readonly Dictionary<string, (DateTimeOffset At, List<LeaderAccount> Accounts)> _whaleAccountsByMarket = new(StringComparer.OrdinalIgnoreCase);
     private DateTimeOffset _lastScan = DateTimeOffset.MinValue;
     private DateTimeOffset _lastPricePoll = DateTimeOffset.MinValue;
     private DateTimeOffset _hyperliquidRetryAfter = DateTimeOffset.MinValue;
+    private readonly List<PendingEmail> _outbox = LoadOutbox();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -93,6 +95,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
                     }
                     _lastScan = now;
                 }
+                await FlushEmailOutboxAsync(stoppingToken);
                 await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
@@ -280,37 +283,50 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         store.UpdateAnalysis(market, chartCandles, technicals, reason, marketData, news);
 
         if (open is not null || store.IsCoolingDown(market.Coin, now)) return;
-        var direction = TechnicalAnalysis.GetConfirmedCross(technicals, config, marketData, news);
+        var trend = config.UseTrendStrategy;
+        var direction = trend
+            ? TechnicalAnalysis.GetTrendSignal(technicals, config, marketData)
+            : TechnicalAnalysis.GetConfirmedCross(technicals, config, marketData, news);
         if (direction is null) return;
-        if (usedBinance)
+        // "classic" blocks on the trader filter; "trend" only records it.
+        if (!trend && usedBinance)
         {
             store.SetStatus(market, "Başarılı trader akışı Hyperliquid fill verisi gerektiriyor; Binance Spot yedeğiyle sinyal üretilmedi.");
             return;
         }
-        var traderFlow = await GetTraderFlowAsync(market, now, ct);
-        if (!traderFlow.Ready)
+        var traderFlow = usedBinance
+            ? TraderFlow.NotReady("Binance Spot yedeği kullanıldığı için bakılmadı", 0, 0)
+            : await GetTraderFlowAsync(market, now, ct);
+        if (!trend && !traderFlow.Ready)
         {
             store.SetStatus(market, $"Teknik {direction} adayı var; başarılı trader teyidi yok: {traderFlow.Message}");
             return;
         }
-        if (!string.Equals(direction, traderFlow.Direction, StringComparison.Ordinal))
+        if (!trend && !string.Equals(direction, traderFlow.Direction, StringComparison.Ordinal))
         {
             store.SetStatus(market, $"Teknik {direction} adayı engellendi; son {config.TraderFillLookbackMinutes} dk başarılı trader akışı {traderFlow.Direction} yönünde ({traderFlow.LongAccounts} long / {traderFlow.ShortAccounts} short).");
             return;
         }
-        reason += $"; son {config.TraderFillLookbackMinutes} dk trader açılışları {traderFlow.Direction}: {traderFlow.LongAccounts} long / {traderFlow.ShortAccounts} short, {traderFlow.ActiveAccounts} hesap, uzlaşma %{traderFlow.ConsensusPercent:F0}";
+        var traderNote = traderFlow.Ready
+            ? $"{traderFlow.Direction} ({traderFlow.LongAccounts} long / {traderFlow.ShortAccounts} short)"
+            : $"teyit yok: {traderFlow.Message}";
+        reason = trend
+            ? $"Trend stratejisi (4s-1g EMA20/50 + 15dk MACD); 15dk RSI {technicals["15m"].Rsi:F1}; kaynak {marketData.Source}; bilgi amaçlı: haber {news.Score}, trader {traderNote}"
+            : $"{reason}; son {config.TraderFillLookbackMinutes} dk trader açılışları {traderNote}";
         store.SetStatus(market, reason);
         var trigger = technicals["15m"];
         var last = trigger.Close;
-        var risk = trigger.Atr * config.StopAtrMultiple;
+        var rewardRatio = trend ? config.TrendRiskRewardRatio : config.RiskRewardRatio;
+        var risk = trigger.Atr * (trend ? config.TrendStopAtrMultiple : config.StopAtrMultiple);
         if (risk <= 0 || risk / last > config.MaxStopDistancePct) return;
         var stop = direction == "LONG" ? last - risk : last + risk;
-        var target = direction == "LONG" ? last + risk * config.RiskRewardRatio : last - risk * config.RiskRewardRatio;
+        var target = direction == "LONG" ? last + risk * rewardRatio : last - risk * rewardRatio;
         var signal = new SignalRecord(Guid.NewGuid().ToString("N"), market.Coin, market.Dex, direction, last, stop, target,
             now, trigger.Rsi, trigger.Ema20, trigger.Ema50, trigger.Macd, trigger.MacdSignal,
-            marketData.Mark, "ACTIVE", null, null, news.Headlines);
+            marketData.Mark, "ACTIVE", null, null, news.Headlines)
+        { Strategy = trend ? "trend" : "classic", TraderNote = traderNote, NewsScore = news.Score };
         store.AddSignal(signal, chartCandles, technicals, marketData, news, reason);
-        if (IsEmailReady(config.Email)) await SendEmailAsync(config.Email, $"[Perp sinyal] {market.Coin} {direction}", signal, marketData, news, reason);
+        if (IsEmailReady(config.Email)) QueueEmail($"[Perp sinyal] {market.Coin} {direction}", signal, marketData, news, reason);
         else logger.LogWarning("Signal for {Coin} saved locally; email is not configured yet.", market.Coin);
         logger.LogInformation("Created {Direction} signal for {Coin} at {Entry}", direction, market.Coin, last);
     }
@@ -319,7 +335,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
     {
         try
         {
-            var leaders = await GetLeaderAccountsAsync(ct);
+            var leaders = await GetWhaleAccountsAsync(market, ct);
             var startTime = now.AddMinutes(-Math.Clamp(config.TraderFillLookbackMinutes, 15, 360)).ToUnixTimeMilliseconds();
             var endTime = now.ToUnixTimeMilliseconds();
             var results = await Task.WhenAll(leaders.Select(async leader =>
@@ -392,6 +408,58 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         _leadersLoadedAt = DateTimeOffset.UtcNow;
         logger.LogInformation("Loaded {Count} profitable high-volume Hyperliquid accounts for trade-flow confirmation", selected.Count);
         return selected;
+    }
+
+    private async Task<List<LeaderAccount>> GetWhaleAccountsAsync(MarketConfig market, CancellationToken ct)
+    {
+        var cacheMinutes = Math.Clamp(config.WhaleAccountRefreshMinutes, 5, 60);
+        if (_whaleAccountsByMarket.TryGetValue(market.Coin, out var cached) && DateTimeOffset.UtcNow - cached.At < TimeSpan.FromMinutes(cacheMinutes))
+            return cached.Accounts;
+
+        // Leader candidates already have positive monthly PnL/ROI and rank highly by PnL or volume.
+        // Keep that track record requirement, then require a currently large position in this market.
+        var candidates = await GetLeaderAccountsAsync(ct);
+        var checks = await Task.WhenAll(candidates.Select(async account =>
+        {
+            await _traderRequestSlots.WaitAsync(ct);
+            try
+            {
+                using var response = await _http.PostAsJsonAsync(config.HyperliquidInfoUrl,
+                    new { type = "clearinghouseState", user = account.Address, dex = market.Dex }, ct);
+                response.EnsureSuccessStatusCode();
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                var notional = GetOpenPositionNotional(doc.RootElement, market);
+                return (Account: account, Notional: notional, Complete: true);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
+            { return (Account: account, Notional: 0d, Complete: false); }
+            finally { _traderRequestSlots.Release(); }
+        }));
+
+        var minimum = Math.Max(0, config.WhaleMinOpenPositionNotionalUsd);
+        var whales = checks.Where(x => x.Complete && x.Notional >= minimum)
+            .Select(x => x.Account).ToList();
+        if (whales.Count == 0)
+            throw new JsonException($"Pozitif aylık performanslı lider adaylar içinde {market.Coin} için ${minimum:N0} üzeri açık pozisyonlu balina bulunamadı ({checks.Count(x => x.Complete)}/{candidates.Count} hesap okundu)");
+        _whaleAccountsByMarket[market.Coin] = (DateTimeOffset.UtcNow, whales);
+        logger.LogInformation("Selected {Count} profitable Hyperliquid whale wallets for {Coin}; minimum current position ${Minimum:N0}", whales.Count, market.Coin, minimum);
+        return whales;
+    }
+
+    private static double GetOpenPositionNotional(JsonElement state, MarketConfig market)
+    {
+        if (!state.TryGetProperty("assetPositions", out var positions) || positions.ValueKind != JsonValueKind.Array) return 0;
+        var total = 0d;
+        foreach (var row in positions.EnumerateArray())
+        {
+            if (!row.TryGetProperty("position", out var position) ||
+                !position.TryGetProperty("coin", out var coin) ||
+                !CoinMatches(coin.GetString() ?? "", market.Coin)) continue;
+            var value = Math.Abs(N(position, "positionValue"));
+            if (value <= 0) value = Math.Abs(N(position, "szi") * N(position, "entryPx"));
+            total += value;
+        }
+        return total;
     }
 
     private static bool TryGetMonthlyStats(JsonElement row, string period, out double pnl, out double roi, out double volume)
@@ -486,21 +554,70 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
     }
 
     private static string Explain(Dictionary<string, TechnicalSnapshot> t, MarketData m, NewsView n) =>
-        $"15dk RSI {t["15m"].Rsi:F1}; EMA/MACD 1s-4s-1g teyitli; funding {(m.Funding is null ? "n/a" : m.Funding.Value.ToString("P4", CultureInfo.InvariantCulture))}; kaynak {m.Source}; haber {n.Score:+#;-#;0}";
+        $"15dk RSI {t["15m"].Rsi:F1}; EMA/MACD 1s-4s-1g teyitli; mum {t["15m"].CandlePattern}; Fib 0.382/0.5/0.618={t["15m"].Fib382:F4}/{t["15m"].Fib50:F4}/{t["15m"].Fib618:F4}; funding {(m.Funding is null ? "n/a" : m.Funding.Value.ToString("P4", CultureInfo.InvariantCulture))}; kaynak {m.Source}; haber {n.Score:+#;-#;0}";
 
-    private static async Task SendEmailAsync(EmailConfig email, string subject, SignalRecord signal, MarketData market, NewsView news, string timeframeSummary)
+    private void QueueEmail(string subject, SignalRecord signal, MarketData market, NewsView news, string timeframeSummary)
     {
-        var password = Environment.GetEnvironmentVariable("PERP_BOT_SMTP_PASSWORD");
-        if (string.IsNullOrWhiteSpace(password)) throw new InvalidOperationException("PERP_BOT_SMTP_PASSWORD not set; signal saved locally but email not sent.");
         var headlines = string.Join("\n", news.Headlines.Take(5).Select(h => $"• {h.Date:u} {h.Title} — {h.Source}"));
         var body = $"{signal.Coin} ({signal.Dex}) {signal.Direction}\nUTC: {signal.CreatedAt:u}\n" +
                    $"Entry: {signal.Entry:G10}\nStop: {signal.Stop:G10}\nTarget: {signal.Target:G10}\n" +
                    $"RSI: {signal.Rsi:F1}; EMA20/50: {signal.Ema20:G10}/{signal.Ema50:G10}; MACD/signal: {signal.Macd:G10}/{signal.MacdSignal:G10}\n" +
                    $"Data source: {market.Source}; mark: {market.Mark:G10}; oracle: {market.Oracle:G10}; funding: {market.Funding:P5}; premium: {market.Premium:P4}\n" +
-                   $"News score: {news.Score}\nTimeframe confluence: {timeframeSummary}\n{headlines}\n\nEmir gönderilmedi. Bu sinyal bir hipotezdir; kayıp riski vardır.";
-        using var message = new MailMessage(email.From, email.To, subject, body);
-        using var smtp = new SmtpClient(email.Host, email.Port) { EnableSsl = email.EnableSsl, Credentials = new NetworkCredential(email.From, password) };
-        await smtp.SendMailAsync(message);
+                   $"News score: {news.Score}\nTimeframe confluence: {timeframeSummary}\n{headlines}\n\nStrateji: {signal.Strategy}\nEmir gönderilmedi. Bu sinyal bir hipotezdir; kayıp riski vardır.";
+        _outbox.Add(new PendingEmail(subject, body, DateTimeOffset.UtcNow, 0, DateTimeOffset.MinValue));
+        SaveOutbox();
+    }
+
+    // Failed messages stay in the outbox and are retried for up to 6 hours.
+    private async Task FlushEmailOutboxAsync(CancellationToken ct)
+    {
+        if (_outbox.Count == 0 || !IsEmailReady(config.Email)) return;
+        var now = DateTimeOffset.UtcNow;
+        for (var i = 0; i < _outbox.Count; i++)
+        {
+            var mail = _outbox[i];
+            if (now < mail.NextAttemptAt) continue;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                var password = Environment.GetEnvironmentVariable("PERP_BOT_SMTP_PASSWORD");
+                using var message = new MailMessage(config.Email.From, config.Email.To, mail.Subject, mail.Body);
+                using var smtp = new SmtpClient(config.Email.Host, config.Email.Port) { EnableSsl = config.Email.EnableSsl, Credentials = new NetworkCredential(config.Email.From, password) };
+                await smtp.SendMailAsync(message, timeout.Token);
+                logger.LogInformation("E-mail sent: {Subject}", mail.Subject);
+                _outbox.RemoveAt(i--);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                if (now - mail.CreatedAt > TimeSpan.FromHours(6))
+                {
+                    logger.LogError(ex, "Giving up on e-mail after 6 hours: {Subject}", mail.Subject);
+                    _outbox.RemoveAt(i--);
+                }
+                else
+                {
+                    var attempts = mail.Attempts + 1;
+                    _outbox[i] = mail with { Attempts = attempts, NextAttemptAt = now.AddMinutes(Math.Min(attempts, 15)) };
+                    logger.LogWarning(ex, "E-mail failed (attempt {Attempt}), will retry: {Subject}", attempts, mail.Subject);
+                }
+            }
+            SaveOutbox();
+        }
+    }
+
+    private static readonly string OutboxPath = Path.Combine(AppContext.BaseDirectory, "email-outbox.json");
+
+    private static List<PendingEmail> LoadOutbox()
+    {
+        try { return File.Exists(OutboxPath) ? JsonSerializer.Deserialize<List<PendingEmail>>(File.ReadAllText(OutboxPath)) ?? [] : []; }
+        catch (Exception ex) when (ex is IOException or JsonException) { return []; }
+    }
+
+    private void SaveOutbox()
+    {
+        try { File.WriteAllText(OutboxPath, JsonSerializer.Serialize(_outbox)); }
+        catch (IOException ex) { logger.LogWarning(ex, "Could not save e-mail outbox"); }
     }
 
     private static bool IsEmailReady(EmailConfig email) =>
@@ -526,20 +643,68 @@ static class TechnicalAnalysis
         for (var j = 1; j < close.Length; j++) tr[j] = Math.Max(candles[j].High - candles[j].Low, Math.Max(Math.Abs(candles[j].High - close[j - 1]), Math.Abs(candles[j].Low - close[j - 1])));
         var atr = EmaSeries(tr, 14)[^1];
         var i = close.Length - 1;
+        var swing = candles.TakeLast(Math.Min(96, candles.Count)).ToList();
+        var swingLow = swing.Min(c => c.Low); var swingHigh = swing.Max(c => c.High); var swingRange = Math.Max(0, swingHigh - swingLow);
+        var candlePattern = DetectCandlePattern(candles[^2], candles[^1]);
         return new TechnicalSnapshot(ema20[i], ema50[i], rsi[i], macdLine[i], signalLine[i], macdLine[i] - signalLine[i],
-            macdLine[i - 1] - signalLine[i - 1], atr, close[i]);
+            macdLine[i - 1] - signalLine[i - 1], atr, close[i], rsi[i - 1],
+            swingLow + swingRange * .382, swingLow + swingRange * .5, swingLow + swingRange * .618, candlePattern)
+        { BarsSinceCrossUp = BarsSinceCross(macdLine, signalLine, 1), BarsSinceCrossDown = BarsSinceCross(macdLine, signalLine, -1) };
+    }
+
+    private static string DetectCandlePattern(Candle previous, Candle current)
+    {
+        var prevBodyLow = Math.Min(previous.Open, previous.Close); var prevBodyHigh = Math.Max(previous.Open, previous.Close);
+        var bodyLow = Math.Min(current.Open, current.Close); var bodyHigh = Math.Max(current.Open, current.Close);
+        var body = Math.Abs(current.Close - current.Open);
+        var range = Math.Max(current.High - current.Low, 1e-12);
+        var upperWick = current.High - bodyHigh; var lowerWick = bodyLow - current.Low;
+        if (current.Close > current.Open && previous.Close < previous.Open && bodyLow <= prevBodyLow && bodyHigh >= prevBodyHigh) return "Bullish engulfing";
+        if (current.Close < current.Open && previous.Close > previous.Open && bodyLow <= prevBodyLow && bodyHigh >= prevBodyHigh) return "Bearish engulfing";
+        if (lowerWick >= body * 2 && lowerWick / range >= .55 && upperWick / range <= .2) return "Hammer";
+        if (upperWick >= body * 2 && upperWick / range >= .55 && lowerWick / range <= .2) return "Shooting star";
+        return "—";
     }
 
     public static string? GetConfirmedCross(Dictionary<string, TechnicalSnapshot> timeframes, BotConfig c, MarketData m, NewsView news)
     {
         if (!timeframes.TryGetValue("15m", out var trigger) || !timeframes.ContainsKey("1h") || !timeframes.ContainsKey("4h") || !timeframes.ContainsKey("1d")) return null;
-        if (m.DayNotional < c.Min24hNotionalUsd || Math.Abs(m.Mark / Math.Max(m.Oracle, 1e-12) - 1) > c.MaxMarkOracleSpreadPct || news.Score <= -2) return null;
-        var longCross = trigger.Close > trigger.Ema50 && trigger.Ema20 > trigger.Ema50 && trigger.Rsi >= c.LongRsiMin && trigger.Rsi <= c.LongRsiMax && trigger.Macd > trigger.MacdSignal && trigger.PreviousHistogram <= 0 && trigger.Histogram > 0;
-        var shortCross = trigger.Close < trigger.Ema50 && trigger.Ema20 < trigger.Ema50 && trigger.Rsi >= c.ShortRsiMin && trigger.Rsi <= c.ShortRsiMax && trigger.Macd < trigger.MacdSignal && trigger.PreviousHistogram >= 0 && trigger.Histogram < 0;
-        var confirmsLong = new[] { "1h", "4h", "1d" }.All(key => { var t = timeframes[key]; return t.Close > t.Ema50 && t.Ema20 > t.Ema50 && t.Macd > t.MacdSignal && t.Rsi > 50 && t.Rsi < 80; });
-        var confirmsShort = new[] { "1h", "4h", "1d" }.All(key => { var t = timeframes[key]; return t.Close < t.Ema50 && t.Ema20 < t.Ema50 && t.Macd < t.MacdSignal && t.Rsi < 50 && t.Rsi > 20; });
-        if (longCross && confirmsLong && news.Score >= 0) return "LONG";
-        if (shortCross && confirmsShort && news.Score <= 0) return "SHORT";
+        if (m.DayNotional < c.Min24hNotionalUsd || Math.Abs(m.Mark / Math.Max(m.Oracle, 1e-12) - 1) > c.MaxMarkOracleSpreadPct) return null;
+        var longSetup = trigger.Close > trigger.Ema50 && trigger.Ema20 > trigger.Ema50 && trigger.Rsi >= c.LongRsiMin && trigger.Rsi <= c.LongRsiMax && trigger.Macd > trigger.MacdSignal && trigger.Histogram > 0;
+        var shortSetup = trigger.Close < trigger.Ema50 && trigger.Ema20 < trigger.Ema50 && trigger.Rsi >= c.ShortRsiMin && trigger.Rsi <= c.ShortRsiMax && trigger.Macd < trigger.MacdSignal && trigger.Histogram < 0;
+        var longCross = longSetup && trigger.PreviousHistogram <= 0;
+        var shortCross = shortSetup && trigger.PreviousHistogram >= 0;
+        var longContinuation = c.AllowMomentumContinuation && longSetup && trigger.Histogram >= trigger.PreviousHistogram;
+        var shortContinuation = c.AllowMomentumContinuation && shortSetup && trigger.Histogram <= trigger.PreviousHistogram;
+        var higher = new[] { "1h", "4h", "1d" }.Select(key => timeframes[key]).ToList();
+        var longConfirmCount = higher.Count(t => t.Close > t.Ema50 && t.Ema20 > t.Ema50 && t.Macd > t.MacdSignal);
+        var shortConfirmCount = higher.Count(t => t.Close < t.Ema50 && t.Ema20 < t.Ema50 && t.Macd < t.MacdSignal);
+        // One higher timeframe can support the setup; requiring every timeframe caused excessive lag.
+        var longTrend = (longCross || longContinuation) && longConfirmCount >= 1;
+        var shortTrend = (shortCross || shortContinuation) && shortConfirmCount >= 1;
+        var fibTolerance = Math.Max(trigger.Atr * .4, trigger.Close * .001);
+        var nearFib = new[] { trigger.Fib382, trigger.Fib50, trigger.Fib618 }.Any(level => Math.Abs(trigger.Close - level) <= fibTolerance);
+        var bullishPattern = trigger.CandlePattern is "Bullish engulfing" or "Hammer";
+        var bearishPattern = trigger.CandlePattern is "Bearish engulfing" or "Shooting star";
+        var oversoldTurn = trigger.Rsi <= c.OversoldRsi && trigger.Rsi > trigger.PreviousRsi &&
+            (trigger.Histogram > trigger.PreviousHistogram || bullishPattern || nearFib) && longConfirmCount >= 1;
+        var overboughtTurn = trigger.Rsi >= c.OverboughtRsi && trigger.Rsi < trigger.PreviousRsi &&
+            (trigger.Histogram < trigger.PreviousHistogram || bearishPattern || nearFib) && shortConfirmCount >= 1;
+        if ((longTrend || oversoldTurn) && news.Score >= 0) return "LONG";
+        if ((shortTrend || overboughtTurn) && news.Score <= 0) return "SHORT";
+        return null;
+    }
+
+    // Trend: 4h and 1d EMA20/50 agree; 15m MACD crossed within the last few closed candles.
+    public static string? GetTrendSignal(Dictionary<string, TechnicalSnapshot> timeframes, BotConfig c, MarketData m)
+    {
+        if (!timeframes.TryGetValue("15m", out var trigger) || !timeframes.TryGetValue("4h", out var h4) || !timeframes.TryGetValue("1d", out var d1)) return null;
+        if (m.DayNotional < c.Min24hNotionalUsd || Math.Abs(m.Mark / Math.Max(m.Oracle, 1e-12) - 1) > c.MaxMarkOracleSpreadPct) return null;
+        var window = Math.Clamp(c.TrendCrossWindow, 1, 20);
+        var longCross = trigger.BarsSinceCrossUp < window && trigger.Histogram > 0 && trigger.Close > trigger.Ema50 && trigger.Ema20 > trigger.Ema50 && trigger.Rsi >= c.LongRsiMin && trigger.Rsi <= c.LongRsiMax;
+        var shortCross = trigger.BarsSinceCrossDown < window && trigger.Histogram < 0 && trigger.Close < trigger.Ema50 && trigger.Ema20 < trigger.Ema50 && trigger.Rsi >= c.ShortRsiMin && trigger.Rsi <= c.ShortRsiMax;
+        if (longCross && h4.Ema20 > h4.Ema50 && d1.Ema20 > d1.Ema50) return "LONG";
+        if (shortCross && h4.Ema20 < h4.Ema50 && d1.Ema20 < d1.Ema50) return "SHORT";
         return null;
     }
 
@@ -551,6 +716,13 @@ static class TechnicalAnalysis
     }
     private static double[] ema12Minus26(double[] values)
     { var a = EmaSeries(values, 12); var b = EmaSeries(values, 26); return a.Zip(b, (x, y) => x - y).ToArray(); }
+    // 0 = the last candle is the cross candle. sign: 1 = upward cross, -1 = downward.
+    private static int BarsSinceCross(double[] macd, double[] signal, int sign)
+    {
+        for (var i = macd.Length - 1; i > 0; i--)
+            if ((macd[i] - signal[i]) * sign > 0 && (macd[i - 1] - signal[i - 1]) * sign <= 0) return macd.Length - 1 - i;
+        return int.MaxValue;
+    }
     private static double[] RsiSeries(double[] close, int period)
     {
         var result = new double[close.Length]; var gain = 0d; var loss = 0d;
@@ -568,14 +740,17 @@ sealed class BotStore
     private const int MaxHistoryRecords = 2_000;
     private const long MaxHistoryBytes = 16 * 1024 * 1024;
     private readonly object _gate = new();
+    private readonly TimeSpan _cooldown;
+    private readonly string _resultsPath = Path.Combine(AppContext.BaseDirectory, "signal-results.csv");
     private readonly ILogger<BotStore> _logger;
     private readonly Dictionary<string, MarketView> _markets = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _cooldowns = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _historyPath = Path.Combine(AppContext.BaseDirectory, "signal-history.json");
     public DateTimeOffset LastUpdate { get; private set; } = DateTimeOffset.UtcNow;
-    public BotStore(ILogger<BotStore> logger)
+    public BotStore(ILogger<BotStore> logger, BotConfig config)
     {
         _logger = logger;
+        _cooldown = TimeSpan.FromHours(Math.Clamp(config.UseTrendStrategy ? config.TrendCooldownHours : 24, 0, 168));
         if (!File.Exists(_historyPath)) return;
         try
         {
@@ -589,7 +764,7 @@ sealed class BotStore
             foreach (var s in history.OrderBy(s => s.CreatedAt).TakeLast(MaxHistoryRecords))
             {
                 GetMarket(s.Coin, s.Dex).Signals.Add(s);
-                if (s.ClosedAt is { } closed && closed.AddHours(24) > DateTimeOffset.UtcNow) _cooldowns[s.Coin] = closed.AddHours(24);
+                if (s.ClosedAt is { } closed && closed + _cooldown > DateTimeOffset.UtcNow) _cooldowns[s.Coin] = closed + _cooldown;
             }
         }
         catch (Exception ex) { _logger.LogWarning(ex, "Could not load signal history"); }
@@ -605,7 +780,22 @@ sealed class BotStore
     public void AddSignal(SignalRecord signal, List<Candle> candles, Dictionary<string, TechnicalSnapshot> technicals, MarketData data, NewsView news, string reason)
     { lock (_gate) { var m = GetMarket(signal.Coin, signal.Dex); m.Signals.Add(signal); m.Candles = candles; m.Technicals = technicals; m.MarketData = data; m.News = news; m.Reason = reason; m.UpdatedAt = DateTimeOffset.UtcNow; LastUpdate = m.UpdatedAt; PruneHistory(); Save(); } }
     public void CloseSignal(string id, string result, double price, DateTimeOffset at)
-    { lock (_gate) { foreach (var m in _markets.Values) { var i = m.Signals.FindIndex(s => s.Id == id && s.Status == "ACTIVE"); if (i < 0) continue; m.Signals[i] = m.Signals[i] with { Status = result, ExitPrice = price, ClosedAt = at }; _cooldowns[m.Coin] = at.AddHours(24); PruneHistory(); Save(); break; } } }
+    { lock (_gate) { foreach (var m in _markets.Values) { var i = m.Signals.FindIndex(s => s.Id == id && s.Status == "ACTIVE"); if (i < 0) continue; m.Signals[i] = m.Signals[i] with { Status = result, ExitPrice = price, ClosedAt = at }; _cooldowns[m.Coin] = at + _cooldown; AppendResult(m.Signals[i]); PruneHistory(); Save(); break; } } }
+    private void AppendResult(SignalRecord s)
+    {
+        static string F(double v) => v.ToString("G10", CultureInfo.InvariantCulture);
+        static string Q(string v) => "\"" + v.Replace("\"", "\"\"") + "\"";
+        var risk = Math.Abs(s.Entry - s.Stop);
+        var r = risk > 0 && s.ExitPrice is { } exit ? (exit - s.Entry) * (s.Direction == "LONG" ? 1 : -1) / risk : 0;
+        try
+        {
+            if (!File.Exists(_resultsPath))
+                File.WriteAllText(_resultsPath, "opened_utc,closed_utc,coin,direction,strategy,entry,stop,target,exit,result,r_before_costs,news_score,trader_flow\n");
+            File.AppendAllText(_resultsPath, string.Join(",", s.CreatedAt.ToString("u"), s.ClosedAt?.ToString("u"), s.Coin, s.Direction, s.Strategy,
+                F(s.Entry), F(s.Stop), F(s.Target), F(s.ExitPrice ?? 0), Q(s.Status), r.ToString("F3", CultureInfo.InvariantCulture), s.NewsScore, Q(s.TraderNote)) + "\n");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _logger.LogWarning(ex, "Could not write signal results"); }
+    }
     private MarketView GetMarket(string coin, string dex) { if (!_markets.TryGetValue(coin, out var m)) _markets[coin] = m = new MarketView(coin, dex); return m; }
     private void PruneHistory()
     {
@@ -648,14 +838,20 @@ sealed class BotConfig
     public string HyperliquidInfoUrl { get; set; } = "https://api.hyperliquid.xyz/info"; public string BinanceMarketDataUrl { get; set; } = "https://data-api.binance.vision";
     public string TraderLeaderboardUrl { get; set; } = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard";
     public int TraderLeaderboardRefreshHours { get; set; } = 24; public int TraderLeaderCountPerCategory { get; set; } = 15;
-    public int TraderFillLookbackMinutes { get; set; } = 60; public int TraderMinActiveAccounts { get; set; } = 3;
-    public double TraderMinConsensusRatio { get; set; } = 0.67; public double TraderMinPositionNotionalUsd { get; set; } = 25000;
+    public int TraderFillLookbackMinutes { get; set; } = 90; public int TraderMinActiveAccounts { get; set; } = 2;
+    public double TraderMinConsensusRatio { get; set; } = 0.55; public double TraderMinPositionNotionalUsd { get; set; } = 10000;
+    public bool AllowMomentumContinuation { get; set; } = true;
+    public int WhaleAccountRefreshMinutes { get; set; } = 15; public double WhaleMinOpenPositionNotionalUsd { get; set; } = 250000;
+    public double OversoldRsi { get; set; } = 32; public double OverboughtRsi { get; set; } = 68;
     public int WebPort { get; set; } = 5080; public int ScanEveryMinutes { get; set; } = 15; public int LivePricePollSeconds { get; set; } = 10;
     public string[] ScanIntervals { get; set; } = ["15m", "1h", "4h", "1d"]; public string ChartInterval { get; set; } = "1h"; public double Min24hNotionalUsd { get; set; } = 1_000_000;
     public double MaxStopDistancePct { get; set; } = 0.04; public double StopAtrMultiple { get; set; } = 1.5; public double RiskRewardRatio { get; set; } = 2;
     public double MaxMarkOracleSpreadPct { get; set; } = 0.01; public double LongRsiMin { get; set; } = 52; public double LongRsiMax { get; set; } = 68;
     public double ShortRsiMin { get; set; } = 32; public double ShortRsiMax { get; set; } = 48; public int NewsLookbackHours { get; set; } = 12;
     public string NewsRssUrlTemplate { get; set; } = "https://news.google.com/rss/search?q={query}%20when:1d&hl=en-US&gl=US&ceid=US:en";
+    public string Strategy { get; set; } = "trend"; public double TrendStopAtrMultiple { get; set; } = 4; public double TrendRiskRewardRatio { get; set; } = 3;
+    public int TrendCrossWindow { get; set; } = 4; public double TrendCooldownHours { get; set; } = 4;
+    public bool UseTrendStrategy => !string.Equals(Strategy, "classic", StringComparison.OrdinalIgnoreCase);
     public EmailConfig Email { get; set; } = new(); public List<MarketConfig> Markets { get; set; } = [];
 }
 sealed class EmailConfig { public string Host { get; set; } = "smtp.gmail.com"; public int Port { get; set; } = 587; public bool EnableSsl { get; set; } = true; public string From { get; set; } = ""; public string To { get; set; } = ""; }
@@ -664,13 +860,24 @@ record Candle(double Open, double High, double Low, double Close, double Volume,
 record MarketData(double Mark, double Oracle, double? Funding, double? Premium, double DayNotional, string Source);
 record NewsHeadline(string Title, string Source, DateTimeOffset Date);
 record NewsView(int Score, List<NewsHeadline> Headlines, string? Error);
-record TechnicalSnapshot(double Ema20, double Ema50, double Rsi, double Macd, double MacdSignal, double Histogram, double PreviousHistogram, double Atr, double Close);
+record TechnicalSnapshot(double Ema20, double Ema50, double Rsi, double Macd, double MacdSignal, double Histogram, double PreviousHistogram, double Atr, double Close, double PreviousRsi,
+    double Fib382, double Fib50, double Fib618, string CandlePattern)
+{
+    public int BarsSinceCrossUp { get; init; }
+    public int BarsSinceCrossDown { get; init; }
+}
+record PendingEmail(string Subject, string Body, DateTimeOffset CreatedAt, int Attempts, DateTimeOffset NextAttemptAt);
 record LeaderAccount(string Address, double MonthPnl, double MonthRoi, double MonthVolume);
 record TraderFlow(bool Ready, string Direction, int LongAccounts, int ShortAccounts, int ActiveAccounts, double ConsensusPercent, string Message)
 {
     public static TraderFlow NotReady(string message, int longs, int shorts) => new(false, "", longs, shorts, longs + shorts, 0, message);
 }
-record SignalRecord(string Id, string Coin, string Dex, string Direction, double Entry, double Stop, double Target, DateTimeOffset CreatedAt, double Rsi, double Ema20, double Ema50, double Macd, double MacdSignal, double MarkAtEntry, string Status, double? ExitPrice, DateTimeOffset? ClosedAt, List<NewsHeadline> Headlines);
+record SignalRecord(string Id, string Coin, string Dex, string Direction, double Entry, double Stop, double Target, DateTimeOffset CreatedAt, double Rsi, double Ema20, double Ema50, double Macd, double MacdSignal, double MarkAtEntry, string Status, double? ExitPrice, DateTimeOffset? ClosedAt, List<NewsHeadline> Headlines)
+{
+    public string Strategy { get; init; } = "classic";
+    public string TraderNote { get; init; } = "";
+    public int NewsScore { get; init; }
+}
 record DashboardState(DateTimeOffset UpdatedAt, List<MarketView> Markets);
 record MarketView(string Coin, string Dex)
 {

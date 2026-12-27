@@ -1,40 +1,27 @@
 # Hyperliquid Signal Bot
 
-Windows 11 için .NET 10 LTS üzerinde çalışan, Hyperliquid'den halka açık piyasa verisi okuyan ve sinyal e-postası gönderen bot. Yerel izleme paneli `http://127.0.0.1:5080` adresindedir. Emir imzalama/gönderme yoktur.
+Read-only market signal bot and local dashboard for macOS (Apple Silicon or Intel) and .NET 10. It reads public market/news data and can send signal emails when SMTP is configured. It does not sign or place trades.
 
-## SDK ve derleme
+## macOS setup
 
-Microsoft .NET SDK 10.0.405 bu çalışma alanında `.tools/dotnet` içine kuruldu. Proje kökünden derleyin:
+From the repository folder:
 
-```powershell
-& .\.tools\dotnet\dotnet.exe --version
-& .\.tools\dotnet\dotnet.exe build .\outputs\HyperliquidSignalBot\HyperliquidSignalBot.csproj -c Release
+```bash
+./setup-macos.sh
+./configure-gmail.sh
+./start-local.sh
 ```
 
-## E-posta ve bot
+The setup script installs the .NET 10 SDK locally in `.tools/dotnet` if needed, creates local `appsettings.json`, and builds the app. Review the settings before starting. `configure-gmail.sh` prompts for sender and recipient, then asks for a Gmail app password without displaying it and saves that password in macOS Keychain. It does not store the password in the settings file. The configured sender and recipient are `tim.osanmaz@gmail.com` and `timucin.ylmz@gmail.com`.
 
-E-posta kurulum penceresini açmak için `setup-email.cmd` dosyasına çift tıklayın. Gönderen (`From`), alıcı (`To`) ve Gmail uygulama parolası ayrı ayrı istenir. E-posta adresleri yerel `appsettings.json` dosyasına yazılır; parola DPAPI ile şifrelenerek `smtp-password.dpapi` dosyasına kaydedilir ve yalnızca aynı Windows hesabında açılır. Normal Gmail hesap parolanızı kullanmayın. Gerçek `appsettings.json` ve parola dosyası Git dışında tutulur; GitHub'a yalnızca örnek ayar dosyası yüklenir.
+`start-local.sh` installs a per-user LaunchAgent and starts it immediately. It starts again when you log in and restarts the bot if it exits. The local dashboard is at [http://127.0.0.1:5080](http://127.0.0.1:5080). `./stop-local.sh` stops the service for the current session; starting it again requires `./start-local.sh`. To remove automatic startup, remove `~/Library/LaunchAgents/com.signalbot.local.plist` and run `launchctl bootout gui/$(id -u)/com.signalbot.local`.
 
-`run-bot.ps1` botu başlatır. Uygulama günlükleri `logs/bot-runtime.log` dosyasına yazılır; günlük dosyası 5 MB sınırında döndürülür ve en fazla 3 eski kopya tutulur. Sinyal geçmişinde en yeni 2.000 kayıt saklanır. Uzak API yanıtları 8 MB ile sınırlandırılmıştır. Panel aynı bilgisayardaki tarayıcıdan `http://127.0.0.1:5080` adresinde açılır.
+App logs are written to `logs/bot-runtime.log`, rotated at 5 MB with up to 3 old files. Signal history keeps the newest 2,000 records. Responses from external APIs are limited to 8 MB. `appsettings.json`, credentials, logs and signal history are excluded from Git.
 
-## Otomatik başlatma ve uyku
+The bot needs internet access to read Hyperliquid, Binance fallback data, Google News RSS, and TradingView embeds. Only BTC and ETH have Binance Spot fallback. NVDA, MSFT, and GOLD require their configured Hyperliquid HIP-3 markets.
 
-`install-startup-shortcut.ps1` kullanıcı Başlangıç klasörüne kısayol koyar. Bot Windows açıldıktan ve kullanıcı oturum açtıktan sonra başlar; oturum açıkken uykuya girip uyanınca çalışmaya devam eder. Uyku sırasında tarama yapılmaz. Bot süreci kapanırsa `run-bot.ps1` 60 saniye sonra yeniden başlatır. Oturum kapatılırsa veya Windows kapanırsa bot durur ve sonraki oturum açılışında yeniden başlar. Kısayol aynı Windows hesabında çalışır ki DPAPI parola dosyasını çözebilsin. `run-bot.ps1` öncelikle güncel `runtime` klasöründeki DLL'i başlatır.
+## Signal logic and limitations
 
-## Zaman dilimleri ve sinyal filtresi
+Every 15 minutes the bot analyzes closed 15m, 1h, 4h and 1d candles. A 15m MACD(12,26,9) crossover must align with RSI, EMA20/50 and MACD direction on the other timeframes. Liquidity, mark/oracle spread, news headline and ATR stop-distance filters also apply. It cross-checks recent activity for accounts selected from monthly Hyperliquid leaderboards; if this public feed is unavailable, it blocks new signals. Signals are hypothetical and do not model fills, fees, slippage, funding, or gaps. Binance fallback data is Spot and can differ from perp execution prices. News scoring is a basic keyword count. No signal filter guarantees a profit or prevents losses.
 
-Her 15 dakikada bir 15 dakika, 1 saat, 4 saat ve 1 günlük **kapanmış** mumlar incelenir. 15 dakikalık MACD(12,26,9) kesişimi gerekir; RSI(14), EMA20/50 ve MACD yönü diğer üç zaman diliminde aynı trendi teyit etmelidir. Ek olarak asgari hacim, mark-oracle farkı, negatif haber başlığı ve ATR stop mesafesi filtreleri uygulanır. Açık sinyal varken yenisi üretilmez; kapanıştan sonra 24 saat beklenir. Stop 1.5 ATR, hedef varsayılan 2R'dir.
-
-Teknik sinyal adayı oluştuğunda ayrıca Hyperliquid aylık liderlik tablosundan kârlı hesaplar seçilir: aylık PnL sıralamasındaki ilk 15 ve aylık hacim sıralamasındaki ilk 15 hesap (aynı adresler tekilleştirilir). Bu hesapların son 60 dakikadaki fill'leri okunur; yalnızca yeni açılışlar sayılır, pencere içinde kapatılan kısım düşülür. En az 3 hesapta en az 25.000 USD net yeni pozisyon ve en az %67 yön birliği aranır. Trader yönü teknik sinyalle çelişirse veya veri alınamazsa sinyal üretilmez. Bu ayarlar `appsettings.json` içinde değiştirilebilir.
-
-Liderlik tablosu, Hyperliquid'in `/info` için belgelenmiş bir isteği değil, ayrı bir herkese açık JSON kaynağıdır. Kaynak biçimi değişebilir; bot bu veri yokken risk önceliği nedeniyle sinyali durdurur. Fills için `/info` `userFillsByTime` kullanılır. Bu akış trader'ları kopyalamaz; geçmiş aylık performans gelecek performans garantisi değildir.
-
-Fiyat grafiği TradingView'in gömülü grafiğini kullanır; seçili marketin perpetual sözleşmesini varsayılan olarak 1 saatlik ve son 1 aylık görünümde açar. 15 dk, 1 sa, 4 sa ve 1 gün aralıkları grafiğin üst araç çubuğundan seçilebilir. TradingView'e erişilemediğinde API'den gelen mumlarla yerel mum grafiği gösterilir; hisse/altın için bu yedek mum verisi yoksa TradingView'de açma bağlantısı görünür. Gösterge değerleri Türkçe sayı biçiminde iki ondalık basamakla görüntülenir.
-
-TradingView sembolleri BTC/ETH için Hyperliquid perpetual feed'ini, NVDA/MSFT/GOLD için Trade[XYZ] HIP-3 perpetual feed'ini kullanır. TradingView grafiği görsel veri kaynağıdır; botun RSI/EMA/MACD hesapları ve e-posta sinyalleri aşağıdaki backend piyasa API'sinden hesaplanır.
-
-## Veri kaynağı yedeği
-
-`BTC` ve `ETH` için Hyperliquid veri isteği başarısız olursa kod Binance'in herkese açık **Spot** piyasa verisine geçer (`data-api.binance.vision`). Kaynak panelde ve sinyal e-postasında belirtilir; bu durumda Binance verisinde funding/mark bilgisi yoktur ve Spot fiyatı Hyperliquid perp giriş fiyatından sapabilir. Bu nedenle yedek kaynakla hesaplanan seviyeleri perp için bire bir emir fiyatı saymayın. Hisse ve altın HIP-3 marketlerinde Binance karşılığı ayarlı değildir; onlar Hyperliquid verisi gerektirir.
-
-Sinyal sonuç takibi fiyatın sanal stop/hedefe ulaşmasına göre yapılır; gerçek fill değildir. Ücret, kayma, funding, büyüklük ve fiyat boşlukları tam modellenmez. Haber puanı Google News RSS başlıklarında basit anahtar kelime sayımıdır; finansallar, token ekonomisi ve zincir üstü veri analizi henüz yoktur. Hiçbir filtre kayıp engelleme garantisi vermez.
+TradingView is used for the embedded chart; local candles are shown as fallback when available.

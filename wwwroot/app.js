@@ -55,7 +55,7 @@ function renderChart(m){
     frame.addEventListener('load',()=>{try{const href=frame.contentWindow.location.href;if(href&&href!=='about:blank')host.classList.add('tv-loaded')}catch{host.classList.add('tv-loaded')}});
   }
   const t=m.technicals||{},intervals=[['15m','15 dk'],['1h','1 sa'],['4h','4 sa'],['1d','1 gün']];
-  $('metrics').innerHTML=intervals.map(([key,label])=>{const x=t[key];return `<div class="metric"><span>${label} · RSI ${x?fmt(x.rsi):'—'}</span><b>EMA ${x?`${fmt(x.ema20)} / ${fmt(x.ema50)}`:'—'}</b><small>MACD ${x?`${fmt(x.macd)} / ${fmt(x.macdSignal)}`:'—'}</small></div>`}).join('');
+  $('metrics').innerHTML=intervals.map(([key,label])=>{const x=t[key];return `<div class="metric"><span>${label} · RSI ${x?fmt(x.rsi):'—'}</span><b>EMA ${x?`${fmt(x.ema20)} / ${fmt(x.ema50)}`:'—'}</b><small>MACD ${x?`${fmt(x.macd)} / ${fmt(x.macdSignal)}`:'—'}</small>${x?`<small>Mum: ${esc(x.candlePattern||'—')} · Fib: ${fmt(x.fib382)} / ${fmt(x.fib50)} / ${fmt(x.fib618)}</small>`:''}</div>`}).join('');
 }
 function renderFallbackChart(m){
   const canvas=$('fallback-chart'),wrap=canvas.parentElement,rect=wrap.getBoundingClientRect(),dpr=window.devicePixelRatio||1;

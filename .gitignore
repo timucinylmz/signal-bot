@@ -5,6 +5,7 @@ bin/
 obj/
 logs/
 .dotnet-cli/
+.tools/
 .nuget/
 build-check/
 runtime/
