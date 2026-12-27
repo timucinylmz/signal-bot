@@ -12,7 +12,7 @@ From the repository folder:
 ./start-local.sh
 ```
 
-The setup script installs the .NET 10 SDK locally in `.tools/dotnet` if needed, creates local `appsettings.json`, and builds the app. Review the settings before starting. `configure-gmail.sh` prompts for sender and recipient, then asks for a Gmail app password without displaying it and saves that password in macOS Keychain. It does not store the password in the settings file. The configured sender and recipient are `tim.osanmaz@gmail.com` and `timucin.ylmz@gmail.com`.
+The setup script installs the .NET 10 SDK locally in `.tools/dotnet` if needed, creates local `appsettings.json`, and builds the app. Review the settings before starting. `configure-gmail.sh` prompts for sender and recipient, then asks for a Gmail app password without displaying it and saves that password in macOS Keychain. It does not store the password in the settings file.
 
 `start-local.sh` installs a per-user LaunchAgent and starts it immediately. It starts again when you log in and restarts the bot if it exits. The local dashboard is at [http://127.0.0.1:5080](http://127.0.0.1:5080). `./stop-local.sh` stops the service for the current session; starting it again requires `./start-local.sh`. To remove automatic startup, remove `~/Library/LaunchAgents/com.signalbot.local.plist` and run `launchctl bootout gui/$(id -u)/com.signalbot.local`.
 
