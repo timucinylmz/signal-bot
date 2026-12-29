@@ -282,7 +282,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         MarketConfig market, bool useBinance, DateTimeOffset now, CancellationToken ct)
     {
         var endTime = ClosedCandleCutoffMs(now);
-        var startTime = now.AddMinutes(-3).ToUnixTimeMilliseconds();
+        var startTime = FloorToInterval(now.AddMinutes(-5).ToUnixTimeMilliseconds(), "1m");
         var candles = useBinance
             ? await GetBinanceCandlesRangeAsync(market, "1m", startTime, endTime, ct)
             : await GetHyperliquidCandlesRangeAsync(market.Coin, "1m", startTime, endTime, ct);
@@ -775,7 +775,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         var body = $"{signal.Coin} ({signal.Dex}) {signal.Direction}\nUTC: {signal.CreatedAt:u}\n" +
                    $"Entry: {signal.Entry:G10}\nStop: {signal.Stop:G10}\nTarget: {signal.Target:G10}\n" +
                    $"RSI: {signal.Rsi:F1}; EMA20/50: {signal.Ema20:G10}/{signal.Ema50:G10}; MACD/signal: {signal.Macd:G10}/{signal.MacdSignal:G10}\n" +
-                   $"Data source: {market.Source}; mark: {market.Mark:G10}; oracle: {market.Oracle:G10}; funding: {market.Funding:P5}; premium: {market.Premium:P4}\n" +
+                   $"Entry source: {signal.PriceSource}; entry is the latest closed 1m candle. Reference mark: {market.Mark:G10}; oracle: {market.Oracle:G10}; funding: {market.Funding:P5}; premium: {market.Premium:P4}\\n" +
                    $"News score: {news.Score}\nTimeframe confluence: {timeframeSummary}\n{headlines}\n\nStrateji: {signal.Strategy}\nEmir gönderilmedi. Bu sinyal bir hipotezdir; kayıp riski vardır.";
         lock (_outbox) { _outbox.Add(new PendingEmail(subject, body, DateTimeOffset.UtcNow, 0, DateTimeOffset.MinValue)); SaveOutbox(); }
     }
