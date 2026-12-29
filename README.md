@@ -29,11 +29,16 @@ rm ~/Library/LaunchAgents/com.signalbot.plist   # otomatik başlatmayı kaldır
 
 ## Çalışma şekli
 
-- Her 15 dakikalık mum kapanışından kısa süre sonra kapanmış mumlar taranır (`ScanEveryMinutes`).
+- Her 15 dakikalık mum kapanışından kısa süre sonra tarama yapılır (`ScanEveryMinutes`).
+- Tarama ve teknik indikatör hesaplarında yalnızca kapanış zamanı en az 2 saniye geçmiş mumlar kullanılır; açık mumlar analize dahil edilmez.
 - Her zaman diliminde en az 210 kapanmış mum gerekir (günlük mum istisnası aşağıda).
-- Giriş fiyatı, tarama anındaki güncel mark fiyatıdır.
-- Açık sinyallerin stop/hedefi yaklaşık dakikada bir Hyperliquid mumlarının en yüksek/en düşük değerinden kontrol edilir. Bot veya Mac kapalı kaldıysa açılınca aradaki mumlar da taranır (3 günden uzun aralıkta 15 dk mumlarla).
-- Aynı mumda hem stop hem hedef görülürse STOP sayılır. Mum stop seviyesinin ötesinde açılırsa çıkış fiyatı açılış fiyatıdır.
+- Sinyal kaydına girişte kullanılan veri kaynağı yazılır (`Hyperliquid` veya `Binance Spot`).
+- Teknik mumlar, sinyal giriş fiyatı ve stop/hedef takibi aynı kaynak ailesinden alınır. Hyperliquid erişilemez ve Binance Spot yedeği kullanılabilirse taramanın tüm zaman dilimleri Spot'tan yeniden yüklenir.
+- Açık sinyaller yaklaşık dakikada bir, girişte kaydedilmiş kaynağın mumlarıyla izlenir. İlgili kaynak erişilemiyorsa sinyal açık kalır; başka kaynağın fiyatıyla kapatılmaz.
+- Sonuç kontrolünde yalnızca tamamen kapanmış mumlar kullanılır. Sinyalin oluşturulmasından önce açılmış mumlar değerlendirmeye alınmaz.
+- Üç günden eski sinyallerde izleme aralığı 15 dakikaya çıkar; aradaki kapanmış mumlar tekrar taranır.
+- Aynı mumda hem stop hem hedef görülürse STOP sayılır. Stop seviyesinin ötesinde açılan mumda çıkış fiyatı daha kötü açılış fiyatıdır.
+- Kaynağı geçmiş kayıtlarda saklanmamış eski sinyaller `Unknown` olarak değerlendirilir ve otomatik kapatma takibine alınmaz; kaynakları kesin olarak belirlenmeden sonuç yazılmaz.
 - Mac uyurken yeni sinyal taraması yapılmaz ve mail gönderilmez.
 
 ## Strateji
@@ -63,7 +68,8 @@ Dosyalar `~/SignalBot` klasöründedir.
 
 - `trend` stratejisinin kanıtlanmış bir üstünlüğü yoktur; sinyaller birer varsayımdır ve kayıp riski vardır.
 - CSV sonuçları gerçek emir gerçekleşmesini göstermez; maili görüp işlem açana kadar fiyat değişebilir.
-- Hyperliquid erişilemezse BTC ve ETH için Binance Spot yedeği kullanılır; perp fiyatından sapabilir. Stop/hedef kontrolü Hyperliquid dönene kadar bekler.
+- Hyperliquid erişilemezse BTC ve ETH için Binance Spot yedeği kullanılabilir; bu taramada tüm mumlar ve sinyal giriş fiyatı Spot kaynağından alınır. Perp fiyatından sapabilir.
+- Yeni sinyaller sonuç takibinde kayıtlı giriş kaynağını kullanır. Geçmiş kayıtların kaynağı bilinmiyorsa otomatik sonuçlandırma yapılmaz.
 - Haber puanı basit bir kelime sayımıdır.
 
 ## Balina takibi
