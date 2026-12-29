@@ -36,7 +36,8 @@ function renderSignals(signals){
   $('signals').innerHTML=signals.slice(0,30).map(s=>{
     const cls=s.direction==='LONG'?'long':'short';
     const pnl=s.exitPrice==null?'':`<span class="sub">Move: ${pct((s.direction==='LONG'?1:-1)*(s.exitPrice-s.entry)/s.entry)}</span>`;
-    return `<div class="signal-card"><div class="signal-top"><span class="signal-name">${esc(s.coin)}<span class="sub">${new Date(s.createdAt).toLocaleString('tr-TR')}</span></span><span class="direction ${cls}">${esc(s.direction)}</span><span class="status">${esc(s.status)}</span></div><div class="signal-grid"><span>Giriş<b>${fmt(s.entry)}</b></span><span>Stop<b>${fmt(s.stop)}</b></span><span>Hedef<b>${fmt(s.target)}</b></span></div>${pnl}</div>`;
+    const source=s.priceSource||'Unknown';
+    return `<div class="signal-card"><div class="signal-top"><span class="signal-name">${esc(s.coin)}<span class="sub">${new Date(s.createdAt).toLocaleString('tr-TR')} · ${esc(source)}</span></span><span class="direction ${cls}">${esc(s.direction)}</span><span class="status">${esc(s.status)}</span></div><div class="signal-grid"><span>Giriş<b>${fmt(s.entry)}</b></span><span>Stop<b>${fmt(s.stop)}</b></span><span>Hedef<b>${fmt(s.target)}</b></span></div>${pnl}</div>`;
   }).join('')||'<div class="empty">Henüz sinyal yok. Bot sadece teyitli MACD kesişimlerinde sinyal üretir.</div>';
 }
 let mountedTradingViewSymbol='';
@@ -46,7 +47,12 @@ function renderChart(m){
   $('price-time').textContent=m.priceUpdatedAt?`${m.priceSource||'—'} sinyal referansı · ${new Date(m.priceUpdatedAt).toLocaleTimeString('tr-TR')}`:'Canlı perp fiyatı grafikte gösteriliyor';
   renderFallbackChart(m);
   const host=$('tradingview-chart');
-  if(m.tradingViewSymbol && mountedTradingViewSymbol!==m.tradingViewSymbol){
+  const chartSource=m.marketData?.source||m.priceSource||'—';
+  if(chartSource==='Binance Spot'){
+    mountedTradingViewSymbol='';
+    host.classList.remove('tv-loaded');
+    host.innerHTML='';
+  } else if(m.tradingViewSymbol && mountedTradingViewSymbol!==m.tradingViewSymbol){
     mountedTradingViewSymbol=m.tradingViewSymbol;
     const params=new URLSearchParams({frameElementId:'tv-chart',symbol:m.tradingViewSymbol,interval:'60',range:'1M',theme:'light',style:'1',locale:'tr',toolbarbg:'f3f6fa',hide_top_toolbar:'0',hide_legend:'0',save_image:'0',allow_symbol_change:'0',hideideas:'1',hide_side_toolbar:'1',withdateranges:'1'});
     host.classList.remove('tv-loaded');
@@ -65,7 +71,7 @@ function renderFallbackChart(m){
   const candles=(m.candles||[]).slice(-720).filter(c=>c.close>0);
   ctx.clearRect(0,0,w,h);ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);
   if(candles.length<2){ctx.fillStyle='#64748b';ctx.font='13px Segoe UI';ctx.fillText('Mum verisi bekleniyor. TradingView perp grafiğini ayrı sekmede açabilirsiniz.',18,30);$('chart-caption').textContent='TradingView bağlantısı kurulamadığında botun yerel mum verisi gösterilir.';return;}
-  $('chart-caption').textContent=`Yerel yedek mum grafiği · ${m.priceSource||'market API'} · son ${candles.length} saat`;
+  $('chart-caption').textContent=`Yerel mum grafiği · ${m.marketData?.source||m.priceSource||'market API'} · son ${candles.length} mum`;
   const highs=candles.map(c=>Number(c.high)),lows=candles.map(c=>Number(c.low)),volumes=candles.map(c=>Number(c.volume)||0);
   let min=Math.min(...lows),max=Math.max(...highs);const pad=(max-min)*.08||1;min-=pad;max+=pad;
   const L=76,R=16,T=18,B=30,VH=Math.min(54,h*.14),PH=h-T-B-VH,PW=w-L-R,step=PW/candles.length,body=Math.max(1,Math.min(8,step*.66));
@@ -84,4 +90,4 @@ function renderFallbackChart(m){
   if(active){for(const [value,color] of [[active.entry,'#b98218'],[active.stop,'#c9475c'],[active.target,'#16845e']]){const yy=y(value);ctx.save();ctx.setLineDash([5,4]);ctx.strokeStyle=color;ctx.beginPath();ctx.moveTo(L,yy);ctx.lineTo(w-R,yy);ctx.stroke();ctx.restore()}}
   ctx.fillStyle='#68778a';ctx.textBaseline='alphabetic';ctx.fillText(new Date(candles[0].endMs).toLocaleDateString('tr-TR'),L,h-8);ctx.fillText('Şimdi',w-48,h-8);
 }
-window.addEventListener('resize',()=>{});refresh();setInterval(refresh,5000);
+window.addEventListener('resize',()=>{const market=state?.markets?.find(m=>m.coin===selected);if(market)renderFallbackChart(market)});refresh();setInterval(refresh,5000);
