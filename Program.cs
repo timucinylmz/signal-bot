@@ -192,35 +192,46 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         return new MarketData(price, price, null, null, volume, "Binance Spot");
     }
 
-    private async Task<List<Candle>> GetHyperliquidCandlesAsync(MarketConfig market, string interval, DateTimeOffset now, int historyDays, CancellationToken ct)
+    // Keep a small safety margin so the exchange cannot return a candle that is still closing.
+    private static long ClosedCandleCutoffMs(DateTimeOffset now) => now.AddSeconds(-2).ToUnixTimeMilliseconds();
+
+    private async Task<List<Candle>> GetHyperliquidCandlesAsync(MarketConfig market, string interval, DateTimeOffset now, int historyDays, CancellationToken ct) =>
+        await GetHyperliquidCandlesRangeAsync(market.Coin, market.Dex, interval,
+            now.AddDays(-historyDays).ToUnixTimeMilliseconds(), ClosedCandleCutoffMs(now), ct);
+
+    private async Task<List<Candle>> GetHyperliquidCandlesRangeAsync(string coin, string dex, string interval, long startTime, long endTime, CancellationToken ct)
     {
-        var request = new { type = "candleSnapshot", req = new { coin = market.Coin, interval, startTime = now.AddDays(-historyDays).ToUnixTimeMilliseconds(), endTime = now.ToUnixTimeMilliseconds() } };
+        var request = new { type = "candleSnapshot", req = new { coin, interval, startTime, endTime } };
         using var response = await _http.PostAsJsonAsync(config.HyperliquidInfoUrl, request, ct);
         response.EnsureSuccessStatusCode();
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-        return doc.RootElement.EnumerateArray().Select(e => new Candle(N(e, "o"), N(e, "h"), N(e, "l"), N(e, "c"), N(e, "v"), L(e, "T")))
-            .Where(c => c.Close > 0 && c.High > 0 && c.Low > 0 && c.EndMs <= now.ToUnixTimeMilliseconds()).DistinctBy(c => c.EndMs).OrderBy(c => c.EndMs).ToList();
+        return doc.RootElement.EnumerateArray()
+            .Select(e => new Candle(N(e, "o"), N(e, "h"), N(e, "l"), N(e, "c"), N(e, "v"), L(e, "t"), L(e, "T")))
+            .Where(c => c.Close > 0 && c.High > 0 && c.Low > 0 && c.StartMs > 0 && c.EndMs >= c.StartMs && c.EndMs <= endTime)
+            .DistinctBy(c => c.StartMs).OrderBy(c => c.StartMs).ToList();
     }
 
-    private async Task<List<Candle>> GetBinanceCandlesAsync(MarketConfig market, string interval, DateTimeOffset now, int historyDays, CancellationToken ct)
+    private Task<List<Candle>> GetBinanceCandlesAsync(MarketConfig market, string interval, DateTimeOffset now, int historyDays, CancellationToken ct) =>
+        GetBinanceCandlesRangeAsync(market, interval, now.AddDays(-historyDays).ToUnixTimeMilliseconds(), ClosedCandleCutoffMs(now), ct);
+
+    private async Task<List<Candle>> GetBinanceCandlesRangeAsync(MarketConfig market, string interval, long startTime, long endTime, CancellationToken ct)
     {
         var candles = new List<Candle>();
-        var start = now.AddDays(-historyDays).ToUnixTimeMilliseconds();
-        var end = now.ToUnixTimeMilliseconds();
-        for (var page = 0; page < 10 && start < end; page++)
+        var pageStart = startTime;
+        for (var page = 0; page < 10 && pageStart < endTime; page++)
         {
-            var url = $"{config.BinanceMarketDataUrl.TrimEnd('/')}/api/v3/klines?symbol={Uri.EscapeDataString(market.BinanceSymbol)}&interval={Uri.EscapeDataString(interval)}&startTime={start}&endTime={end}&limit=1000";
+            var url = $"{config.BinanceMarketDataUrl.TrimEnd('/')}/api/v3/klines?symbol={Uri.EscapeDataString(market.BinanceSymbol)}&interval={Uri.EscapeDataString(interval)}&startTime={pageStart}&endTime={endTime}&limit=1000";
             using var response = await _http.GetAsync(url, ct); response.EnsureSuccessStatusCode();
             using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
             var batch = doc.RootElement.EnumerateArray().Select(row => new Candle(
-                At(row, 1), At(row, 2), At(row, 3), At(row, 4), At(row, 5), row[6].GetInt64()))
-                .Where(c => c.Close > 0 && c.EndMs <= end).ToList();
+                At(row, 1), At(row, 2), At(row, 3), At(row, 4), At(row, 5), row[0].GetInt64(), row[6].GetInt64()))
+                .Where(c => c.Close > 0 && c.High > 0 && c.Low > 0 && c.StartMs >= startTime && c.EndMs >= c.StartMs && c.EndMs <= endTime).ToList();
             if (batch.Count == 0) break;
             candles.AddRange(batch);
-            start = batch[^1].EndMs + 1;
+            pageStart = batch[^1].EndMs + 1;
             if (batch.Count < 1000) break;
         }
-        return candles.GroupBy(c => c.EndMs).Select(g => g.First()).OrderBy(c => c.EndMs).ToList();
+        return candles.GroupBy(c => c.StartMs).Select(g => g.First()).OrderBy(c => c.StartMs).ToList();
     }
 
     private static double At(JsonElement row, int index) => double.TryParse(row[index].ToString(), CultureInfo.InvariantCulture, out var value) ? value : 0;
