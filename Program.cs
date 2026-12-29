@@ -196,10 +196,10 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
     private static long ClosedCandleCutoffMs(DateTimeOffset now) => now.AddSeconds(-2).ToUnixTimeMilliseconds();
 
     private async Task<List<Candle>> GetHyperliquidCandlesAsync(MarketConfig market, string interval, DateTimeOffset now, int historyDays, CancellationToken ct) =>
-        await GetHyperliquidCandlesRangeAsync(market.Coin, market.Dex, interval,
+        await GetHyperliquidCandlesRangeAsync(market.Coin, interval,
             now.AddDays(-historyDays).ToUnixTimeMilliseconds(), ClosedCandleCutoffMs(now), ct);
 
-    private async Task<List<Candle>> GetHyperliquidCandlesRangeAsync(string coin, string dex, string interval, long startTime, long endTime, CancellationToken ct)
+    private async Task<List<Candle>> GetHyperliquidCandlesRangeAsync(string coin, string interval, long startTime, long endTime, CancellationToken ct)
     {
         var request = new { type = "candleSnapshot", req = new { coin, interval, startTime, endTime } };
         using var response = await _http.PostAsJsonAsync(config.HyperliquidInfoUrl, request, ct);
@@ -276,6 +276,22 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         if (index < 0 || doc.RootElement[1].GetArrayLength() <= index) return null;
         var ctx = doc.RootElement[1][index];
         return new MarketData(N(ctx, "markPx"), N(ctx, "oraclePx"), N(ctx, "funding"), N(ctx, "premium"), N(ctx, "dayNtlVlm"), "Hyperliquid");
+    }
+
+    private async Task<(double Price, DateTimeOffset At)?> GetSignalEntryPriceAsync(
+        MarketConfig market, bool useBinance, DateTimeOffset now, CancellationToken ct)
+    {
+        var endTime = ClosedCandleCutoffMs(now);
+        var startTime = now.AddMinutes(-3).ToUnixTimeMilliseconds();
+        var candles = useBinance
+            ? await GetBinanceCandlesRangeAsync(market, "1m", startTime, endTime, ct)
+            : await GetHyperliquidCandlesRangeAsync(market.Coin, "1m", startTime, endTime, ct);
+        var latest = candles.OrderBy(c => c.EndMs).LastOrDefault();
+        if (latest is null || latest.Close <= 0 ||
+            now - DateTimeOffset.FromUnixTimeMilliseconds(latest.EndMs) > TimeSpan.FromMinutes(2))
+            return null;
+
+        return (latest.Close, DateTimeOffset.FromUnixTimeMilliseconds(latest.EndMs));
     }
 
     private async Task ScanMarketAsync(MarketConfig market, CancellationToken ct)
@@ -426,7 +442,13 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             : $"{reason}; son {config.TraderFillLookbackMinutes} dk trader açılışları {traderNote}";
         store.SetStatus(market, reason);
         var trigger = technicals["15m"];
-        var last = marketData.Mark > 0 ? marketData.Mark : trigger.Close;
+        var entry = await GetSignalEntryPriceAsync(market, useBinance, DateTimeOffset.UtcNow, ct);
+        if (entry is null)
+        {
+            store.SetStatus(market, $"Sinyal adayı {direction}; aynı veri kaynağından güncel kapanmış 1 dakikalık giriş fiyatı alınamadı.");
+            return;
+        }
+        var last = entry.Value.Price;
         var rewardRatio = trend ? config.TrendRiskRewardRatio : config.RiskRewardRatio;
         var risk = trigger.Atr * (trend ? config.TrendStopAtrMultiple : config.StopAtrMultiple);
         if (risk <= 0 || last <= 0 || risk / last > config.MaxStopDistancePct)
@@ -437,7 +459,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         var stop = direction == "LONG" ? last - risk : last + risk;
         var target = direction == "LONG" ? last + risk * rewardRatio : last - risk * rewardRatio;
         var signal = new SignalRecord(Guid.NewGuid().ToString("N"), market.Coin, market.Dex, direction, last, stop, target,
-            now, trigger.Rsi, trigger.Ema20, trigger.Ema50, trigger.Macd, trigger.MacdSignal,
+            entry.Value.At, trigger.Rsi, trigger.Ema20, trigger.Ema50, trigger.Macd, trigger.MacdSignal,
             marketData.Mark, "ACTIVE", null, null, news.Headlines)
         {
             Strategy = !trend ? "classic" : shortHistory ? "trend-short" : "trend",
@@ -680,18 +702,20 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
 
             var createdMs = signal.CreatedAt.ToUnixTimeMilliseconds();
             var cursor = _checkedUntil.TryGetValue(signal.Id, out var checkedUntil) ? checkedUntil : createdMs;
-            var interval = now - signal.CreatedAt < TimeSpan.FromDays(3) ? "1m" : "15m";
+            var interval = now.ToUnixTimeMilliseconds() - cursor < TimeSpan.FromDays(3).TotalMilliseconds ? "1m" : "15m";
             var queryFrom = FloorToInterval(Math.Max(createdMs, cursor), interval);
 
             try
             {
                 var candles = isBinanceSpot
                     ? await GetBinanceCandlesRangeAsync(market, interval, queryFrom, endTime, ct)
-                    : await GetHyperliquidCandlesRangeAsync(signal.Coin, signal.Dex, interval, queryFrom, endTime, ct);
+                    : await GetHyperliquidCandlesRangeAsync(signal.Coin, interval, queryFrom, endTime, ct);
 
                 var isLong = signal.Direction == "LONG";
                 foreach (var candle in candles
-                    .Where(c => c.StartMs >= createdMs && c.EndMs >= cursor && c.EndMs <= endTime)
+                    // Do not count an aggregate candle that began before the last checked cursor.
+                    // Its high/low can include a level touch that happened before this tracking window.
+                    .Where(c => c.StartMs >= Math.Max(createdMs, cursor) && c.EndMs <= endTime)
                     .OrderBy(c => c.StartMs))
                 {
                     if (candle.High <= 0 || candle.Low <= 0) continue;
