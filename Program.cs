@@ -327,8 +327,8 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
                         ?? candlesByInterval.GetValueOrDefault("15m")
                         ?? candlesByInterval.Values.FirstOrDefault()
                         ?? [];
-                    var technicals = candlesByInterval.ToDictionary(kv => kv.Key, kv => TechnicalAnalysis.Calculate(kv.Value), StringComparer.OrdinalIgnoreCase);
-                    store.UpdateAnalysis(market, chart.TakeLast(900).ToList(), technicals, "Market bu DEX'te bulunamadı.");
+                    var unavailableMarketTechnicals = candlesByInterval.ToDictionary(kv => kv.Key, kv => TechnicalAnalysis.Calculate(kv.Value), StringComparer.OrdinalIgnoreCase);
+                    store.UpdateAnalysis(market, chart.TakeLast(900).ToList(), unavailableMarketTechnicals, "Market bu DEX'te bulunamadı.");
                     return;
                 }
             }
