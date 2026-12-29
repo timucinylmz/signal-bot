@@ -1079,8 +1079,8 @@ record SignalRecord(string Id, string Coin, string Dex, string Direction, double
     public string Strategy { get; init; } = "classic";
     public string TraderNote { get; init; } = "";
     public int NewsScore { get; init; }
-    // Older persisted signals predate explicit source tracking; they were checked against Hyperliquid.
-    public string PriceSource { get; init; } = "Hyperliquid";
+    // Historical signals did not persist their source; never guess it during automatic exit tracking.
+    public string PriceSource { get; init; } = "Unknown";
 }
 record DashboardState(DateTimeOffset UpdatedAt, List<MarketView> Markets);
 record MarketView(string Coin, string Dex)
