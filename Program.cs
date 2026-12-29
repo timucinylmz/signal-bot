@@ -236,76 +236,158 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
 
     private static double At(JsonElement row, int index) => double.TryParse(row[index].ToString(), CultureInfo.InvariantCulture, out var value) ? value : 0;
 
+    private async Task<(Dictionary<string, List<Candle>> Candles, bool ShortHistory, string? Problem)> LoadCandlesForSourceAsync(
+        MarketConfig market, IReadOnlyList<string> intervals, DateTimeOffset now, bool useBinance, CancellationToken ct)
+    {
+        var candlesByInterval = new Dictionary<string, List<Candle>>(StringComparer.OrdinalIgnoreCase);
+        var shortHistory = false;
+        foreach (var interval in intervals)
+        {
+            var historyDays = interval switch { "15m" => 30, "1h" => 35, "4h" => 100, "1d" => 420, _ => 30 };
+            var candles = useBinance
+                ? await GetBinanceCandlesAsync(market, interval, now, historyDays, ct)
+                : await GetHyperliquidCandlesAsync(market, interval, now, historyDays, ct);
+
+            if (interval == "1d" && config.UseTrendStrategy && candles.Count < 210)
+            {
+                shortHistory = true;
+                continue;
+            }
+
+            var maxAge = interval switch { "15m" => TimeSpan.FromMinutes(30), "1h" => TimeSpan.FromHours(2), "4h" => TimeSpan.FromHours(8), "1d" => TimeSpan.FromHours(48), _ => TimeSpan.FromHours(2) };
+            if (candles.Count < 210 || candles[^1].EndMs < now.Subtract(maxAge).ToUnixTimeMilliseconds())
+                return (candlesByInterval, shortHistory, $"Bekle: {interval} için 210 kapanmış mum ve güncel veri gerekli.");
+
+            candlesByInterval[interval] = candles;
+        }
+
+        return (candlesByInterval, shortHistory, null);
+    }
+
+    private async Task<MarketData?> GetHyperliquidMarketDataAsync(MarketConfig market, CancellationToken ct)
+    {
+        using var response = await _http.PostAsJsonAsync(config.HyperliquidInfoUrl, new { type = "metaAndAssetCtxs", dex = market.Dex }, ct);
+        response.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() < 2) return null;
+
+        var universe = doc.RootElement[0].GetProperty("universe").EnumerateArray().ToList();
+        var index = universe.FindIndex(x => x.GetProperty("name").GetString() == market.Coin);
+        if (index < 0 || doc.RootElement[1].GetArrayLength() <= index) return null;
+        var ctx = doc.RootElement[1][index];
+        return new MarketData(N(ctx, "markPx"), N(ctx, "oraclePx"), N(ctx, "funding"), N(ctx, "premium"), N(ctx, "dayNtlVlm"), "Hyperliquid");
+    }
+
     private async Task ScanMarketAsync(MarketConfig market, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
         var intervals = config.ScanIntervals.Append(config.ChartInterval).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var candlesByInterval = new Dictionary<string, List<Candle>>(StringComparer.OrdinalIgnoreCase);
-        var usedBinance = false;
-        var shortHistory = false; // newly listed market: not enough daily candles yet
-        foreach (var interval in intervals)
+        var shortHistory = false;
+        var useBinance = now < _hyperliquidRetryAfter;
+        MarketData? marketData = null;
+
+        if (!useBinance)
         {
-            var historyDays = interval switch { "15m" => 30, "1h" => 35, "4h" => 100, "1d" => 420, _ => 30 };
-            List<Candle> candles;
-            if (now < _hyperliquidRetryAfter && !string.IsNullOrWhiteSpace(market.BinanceSymbol))
+            try
             {
-                try { candles = await GetBinanceCandlesAsync(market, interval, now, historyDays, ct); }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+                var loaded = await LoadCandlesForSourceAsync(market, intervals, now, useBinance: false, ct);
+                if (loaded.Problem is not null)
                 {
-                    store.SetStatus(market, $"Hyperliquid ve Binance mum verisi şu anda erişilemiyor: {ex.Message}");
+                    var partial = loaded.Candles.GetValueOrDefault(config.ChartInterval)
+                        ?? loaded.Candles.GetValueOrDefault("15m")
+                        ?? loaded.Candles.Values.FirstOrDefault()
+                        ?? [];
+                    store.UpdateAnalysis(market, partial.TakeLast(900).ToList(), new(), loaded.Problem);
                     return;
                 }
-                usedBinance = true;
-                _binanceFallbackMarkets.Add(market.Coin);
-                store.SetStatus(market, "Hyperliquid API geçici olarak erişilemiyor; veri Binance Spot yedeğinden.");
+
+                candlesByInterval = loaded.Candles;
+                shortHistory = loaded.ShortHistory;
+                marketData = await GetHyperliquidMarketDataAsync(market, ct);
+                if (marketData is null)
+                {
+                    var chart = candlesByInterval.GetValueOrDefault(config.ChartInterval)
+                        ?? candlesByInterval.GetValueOrDefault("15m")
+                        ?? candlesByInterval.Values.FirstOrDefault()
+                        ?? [];
+                    var technicals = candlesByInterval.ToDictionary(kv => kv.Key, kv => TechnicalAnalysis.Calculate(kv.Value), StringComparer.OrdinalIgnoreCase);
+                    store.UpdateAnalysis(market, chart.TakeLast(900).ToList(), technicals, "Market bu DEX'te bulunamadı.");
+                    return;
+                }
             }
-            else if (now < _hyperliquidRetryAfter)
+            catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException or JsonException) && !ct.IsCancellationRequested)
+            {
+                if (string.IsNullOrWhiteSpace(market.BinanceSymbol))
+                {
+                    store.SetStatus(market, $"Hyperliquid veri kaynağı erişilemiyor; bu market için yedek kaynak tanımlı değil: {ex.Message}");
+                    logger.LogWarning(ex, "Hyperliquid data unavailable for {Coin}; no fallback is configured", market.Coin);
+                    return;
+                }
+
+                _hyperliquidRetryAfter = DateTimeOffset.UtcNow.AddMinutes(5);
+                useBinance = true;
+                logger.LogWarning(ex, "Hyperliquid data unavailable for {Coin}; restarting the entire scan with Binance Spot {Symbol}", market.Coin, market.BinanceSymbol);
+            }
+        }
+
+        if (useBinance)
+        {
+            if (string.IsNullOrWhiteSpace(market.BinanceSymbol))
             {
                 store.SetStatus(market, "Hyperliquid API geçici olarak erişilemiyor; bu market için yedek kaynak tanımlı değil.");
                 return;
             }
-            else try { candles = await GetHyperliquidCandlesAsync(market, interval, now, historyDays, ct); }
-            catch (Exception ex) when (!string.IsNullOrWhiteSpace(market.BinanceSymbol) && ex is (HttpRequestException or TaskCanceledException))
+
+            try
             {
-                _hyperliquidRetryAfter = DateTimeOffset.UtcNow.AddMinutes(5);
-                logger.LogWarning("Hyperliquid candles unavailable for {Coin}/{Interval}; using Binance spot {Symbol}", market.Coin, interval, market.BinanceSymbol);
-                candles = await GetBinanceCandlesAsync(market, interval, now, historyDays, ct);
-                usedBinance = true;
-                _binanceFallbackMarkets.Add(market.Coin);
-                store.SetStatus(market, "Kaynak Binance Spot; Hyperliquid API erişilemiyor.");
+                var loaded = await LoadCandlesForSourceAsync(market, intervals, now, useBinance: true, ct);
+                if (loaded.Problem is not null)
+                {
+                    var partial = loaded.Candles.GetValueOrDefault(config.ChartInterval)
+                        ?? loaded.Candles.GetValueOrDefault("15m")
+                        ?? loaded.Candles.Values.FirstOrDefault()
+                        ?? [];
+                    store.UpdateAnalysis(market, partial.TakeLast(900).ToList(), new(), loaded.Problem);
+                    return;
+                }
+
+                candlesByInterval = loaded.Candles;
+                shortHistory = loaded.ShortHistory;
+                marketData = await GetBinanceMarketDataAsync(market, ct);
+                await UpdateBinancePriceAsync(market, ct);
             }
-            if (interval == "1d" && config.UseTrendStrategy && candles.Count < 210) { shortHistory = true; continue; }
-            var maxAge = interval switch { "15m" => TimeSpan.FromMinutes(30), "1h" => TimeSpan.FromHours(2), "4h" => TimeSpan.FromHours(8), "1d" => TimeSpan.FromHours(48), _ => TimeSpan.FromHours(2) };
-            if (candles.Count < 210 || candles[^1].EndMs < now.Subtract(maxAge).ToUnixTimeMilliseconds())
+            catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException or JsonException) && !ct.IsCancellationRequested)
             {
-                store.UpdateAnalysis(market, candlesByInterval.GetValueOrDefault(config.ChartInterval, candles).TakeLast(900).ToList(), new(), $"Bekle: {interval} için 210 kapanmış mum ve güncel veri gerekli.");
+                store.SetStatus(market, $"Hyperliquid ve Binance Spot veri kaynakları şu anda erişilemiyor: {ex.Message}");
+                logger.LogWarning(ex, "Both Hyperliquid and Binance Spot data failed for {Coin}", market.Coin);
                 return;
             }
-            candlesByInterval[interval] = candles;
-        }
-        if (!usedBinance) _binanceFallbackMarkets.Remove(market.Coin);
-        var technicals = candlesByInterval.ToDictionary(kv => kv.Key, kv => TechnicalAnalysis.Calculate(kv.Value), StringComparer.OrdinalIgnoreCase);
-        var chartCandles = candlesByInterval.GetValueOrDefault(config.ChartInterval, candlesByInterval["15m"]).TakeLast(900).ToList();
 
-        MarketData marketData;
-        if (usedBinance)
-        {
-            await UpdateBinancePriceAsync(market, ct);
-            marketData = await GetBinanceMarketDataAsync(market, ct);
+            _binanceFallbackMarkets.Add(market.Coin);
+            store.SetStatus(market, "Kaynak Binance Spot; tüm zaman dilimleri ve sinyal fiyatı aynı yedek kaynaktan alındı.");
         }
-        else try
+        else
         {
-            using var contextResponse = await _http.PostAsJsonAsync(config.HyperliquidInfoUrl, new { type = "metaAndAssetCtxs", dex = market.Dex }, ct);
-            contextResponse.EnsureSuccessStatusCode();
-            using var contextDoc = JsonDocument.Parse(await contextResponse.Content.ReadAsStringAsync(ct));
-            var universe = contextDoc.RootElement[0].GetProperty("universe").EnumerateArray().ToList();
-            var index = universe.FindIndex(x => x.GetProperty("name").GetString() == market.Coin);
-            if (index < 0) { store.UpdateAnalysis(market, chartCandles, technicals, "Market bu DEX'te bulunamadı."); return; }
-            var ctx = contextDoc.RootElement[1][index];
-            marketData = new MarketData(N(ctx, "markPx"), N(ctx, "oraclePx"), N(ctx, "funding"), N(ctx, "premium"), N(ctx, "dayNtlVlm"), "Hyperliquid");
+            _binanceFallbackMarkets.Remove(market.Coin);
         }
-        catch (Exception ex) when (!string.IsNullOrWhiteSpace(market.BinanceSymbol) && ex is (HttpRequestException or TaskCanceledException))
-        { _hyperliquidRetryAfter = DateTimeOffset.UtcNow.AddMinutes(5); _binanceFallbackMarkets.Add(market.Coin); usedBinance = true; marketData = await GetBinanceMarketDataAsync(market, ct); await UpdateBinancePriceAsync(market, ct); logger.LogWarning("Using Binance spot stats for {Coin}: {Reason}", market.Coin, ex.Message); }
+
+        if (marketData is null || candlesByInterval.Count == 0)
+        {
+            store.SetStatus(market, "Sinyal üretimi için tutarlı piyasa verisi henüz hazır değil.");
+            return;
+        }
+
+        var technicals = candlesByInterval.ToDictionary(kv => kv.Key, kv => TechnicalAnalysis.Calculate(kv.Value), StringComparer.OrdinalIgnoreCase);
+        var chartCandles = (candlesByInterval.GetValueOrDefault(config.ChartInterval)
+            ?? candlesByInterval.GetValueOrDefault("15m")
+            ?? candlesByInterval.Values.First()).TakeLast(900).ToList();
+        if (!technicals.ContainsKey("15m"))
+        {
+            store.UpdateAnalysis(market, chartCandles, technicals, "Sinyal üretimi için 15 dakikalık mum verisi gerekli.", marketData);
+            return;
+        }
+
         var news = await ReadNewsAsync(market, ct);
         var open = store.GetOpenSignal(market.Coin);
         var reason = Explain(technicals, marketData, news);
@@ -318,12 +400,12 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             : TechnicalAnalysis.GetConfirmedCross(technicals, config, marketData, news);
         if (direction is null) return;
         // "classic" blocks on the trader filter; "trend" only records it.
-        if (!trend && usedBinance)
+        if (!trend && useBinance)
         {
             store.SetStatus(market, "Başarılı trader akışı Hyperliquid fill verisi gerektiriyor; Binance Spot yedeğiyle sinyal üretilmedi.");
             return;
         }
-        var traderFlow = usedBinance
+        var traderFlow = useBinance
             ? TraderFlow.NotReady("Binance Spot yedeği kullanıldığı için bakılmadı", 0, 0)
             : await GetTraderFlowAsync(market, now, ct);
         if (!trend && !traderFlow.Ready)
@@ -344,12 +426,12 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             : $"{reason}; son {config.TraderFillLookbackMinutes} dk trader açılışları {traderNote}";
         store.SetStatus(market, reason);
         var trigger = technicals["15m"];
-        var last = marketData.Mark > 0 ? marketData.Mark : trigger.Close; // price available when the signal is sent
+        var last = marketData.Mark > 0 ? marketData.Mark : trigger.Close;
         var rewardRatio = trend ? config.TrendRiskRewardRatio : config.RiskRewardRatio;
         var risk = trigger.Atr * (trend ? config.TrendStopAtrMultiple : config.StopAtrMultiple);
-        if (risk <= 0 || risk / last > config.MaxStopDistancePct)
+        if (risk <= 0 || last <= 0 || risk / last > config.MaxStopDistancePct)
         {
-            store.SetStatus(market, $"{direction} adayı atlandı: stop mesafesi %{risk / last * 100:F1}, sınır %{config.MaxStopDistancePct * 100:F1}.");
+            store.SetStatus(market, $"{direction} adayı atlandı: stop mesafesi %{(last > 0 ? risk / last * 100 : 0):F1}, sınır %{config.MaxStopDistancePct * 100:F1}.");
             return;
         }
         var stop = direction == "LONG" ? last - risk : last + risk;
@@ -357,11 +439,16 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         var signal = new SignalRecord(Guid.NewGuid().ToString("N"), market.Coin, market.Dex, direction, last, stop, target,
             now, trigger.Rsi, trigger.Ema20, trigger.Ema50, trigger.Macd, trigger.MacdSignal,
             marketData.Mark, "ACTIVE", null, null, news.Headlines)
-        { Strategy = !trend ? "classic" : shortHistory ? "trend-short" : "trend", TraderNote = traderNote, NewsScore = news.Score };
+        {
+            Strategy = !trend ? "classic" : shortHistory ? "trend-short" : "trend",
+            TraderNote = traderNote,
+            NewsScore = news.Score,
+            PriceSource = marketData.Source
+        };
         store.AddSignal(signal, chartCandles, technicals, marketData, news, reason);
         if (IsEmailReady(config.Email)) QueueEmail($"[Perp sinyal{(shortHistory ? " - DENEYSEL" : "")}] {market.Coin} {direction}", signal, marketData, news, reason);
         else logger.LogWarning("Signal for {Coin} saved locally; email is not configured yet.", market.Coin);
-        logger.LogInformation("Created {Direction} signal for {Coin} at {Entry}", direction, market.Coin, last);
+        logger.LogInformation("Created {Direction} signal for {Coin} at {Entry} from {Source}", direction, market.Coin, last, marketData.Source);
     }
 
     private async Task<TraderFlow> GetTraderFlowAsync(MarketConfig market, DateTimeOffset now, CancellationToken ct)
