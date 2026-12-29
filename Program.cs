@@ -631,42 +631,94 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         fillCoin.EndsWith($":{configuredCoin}", StringComparison.OrdinalIgnoreCase) ||
         configuredCoin.EndsWith($":{fillCoin}", StringComparison.OrdinalIgnoreCase);
 
-    // Stop/target are checked against Hyperliquid candle highs/lows, so wicks and downtime are not missed.
+    private static long IntervalMilliseconds(string interval) => interval switch
+    {
+        "1m" => 60_000,
+        "15m" => 15 * 60_000,
+        "1h" => 60 * 60_000,
+        "4h" => 4 * 60 * 60_000,
+        "1d" => 24 * 60 * 60_000,
+        _ => 15 * 60_000
+    };
+
+    private static long FloorToInterval(long timestampMs, string interval)
+    {
+        var size = IntervalMilliseconds(interval);
+        return timestampMs / size * size;
+    }
+
     private async Task UpdateOpenSignalsAsync(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
-        if (now - _lastExitCheck < TimeSpan.FromSeconds(60) || now < _hyperliquidRetryAfter) return;
+        if (now - _lastExitCheck < TimeSpan.FromSeconds(60)) return;
         _lastExitCheck = now;
+        var endTime = ClosedCandleCutoffMs(now);
+
         foreach (var signal in store.GetState().Markets.SelectMany(m => m.Signals).Where(s => s.Status == "ACTIVE").ToList())
         {
-            var from = _checkedUntil.TryGetValue(signal.Id, out var t) ? t : signal.CreatedAt.ToUnixTimeMilliseconds();
-            var interval = now.ToUnixTimeMilliseconds() - from < TimeSpan.FromDays(3).TotalMilliseconds ? "1m" : "15m";
+            var market = config.Markets.FirstOrDefault(m =>
+                string.Equals(m.Coin, signal.Coin, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(m.Dex, signal.Dex, StringComparison.OrdinalIgnoreCase));
+            if (market is null)
+            {
+                logger.LogWarning("Cannot track signal {SignalId}: market configuration for {Coin}/{Dex} was not found", signal.Id, signal.Coin, signal.Dex);
+                continue;
+            }
+
+            var isBinanceSpot = string.Equals(signal.PriceSource, "Binance Spot", StringComparison.OrdinalIgnoreCase);
+            if (!isBinanceSpot && !string.Equals(signal.PriceSource, "Hyperliquid", StringComparison.OrdinalIgnoreCase))
+            {
+                logger.LogWarning("Cannot track signal {SignalId}: unsupported entry data source {Source}", signal.Id, signal.PriceSource);
+                continue;
+            }
+            if (isBinanceSpot && string.IsNullOrWhiteSpace(market.BinanceSymbol))
+            {
+                logger.LogError("Cannot track Binance Spot signal {SignalId}: BinanceSymbol is missing for {Coin}", signal.Id, signal.Coin);
+                continue;
+            }
+            if (!isBinanceSpot && now < _hyperliquidRetryAfter) continue;
+
+            var createdMs = signal.CreatedAt.ToUnixTimeMilliseconds();
+            var cursor = _checkedUntil.TryGetValue(signal.Id, out var checkedUntil) ? checkedUntil : createdMs;
+            var interval = now - signal.CreatedAt < TimeSpan.FromDays(3) ? "1m" : "15m";
+            var queryFrom = FloorToInterval(Math.Max(createdMs, cursor), interval);
+
             try
             {
-                var request = new { type = "candleSnapshot", req = new { coin = signal.Coin, interval, startTime = from, endTime = now.ToUnixTimeMilliseconds() } };
-                using var response = await _http.PostAsJsonAsync(config.HyperliquidInfoUrl, request, ct);
-                response.EnsureSuccessStatusCode();
-                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                var candles = isBinanceSpot
+                    ? await GetBinanceCandlesRangeAsync(market, interval, queryFrom, endTime, ct)
+                    : await GetHyperliquidCandlesRangeAsync(signal.Coin, signal.Dex, interval, queryFrom, endTime, ct);
+
                 var isLong = signal.Direction == "LONG";
-                // only candles that opened after the signal
-                foreach (var c in doc.RootElement.EnumerateArray().Where(e => L(e, "t") >= signal.CreatedAt.ToUnixTimeMilliseconds()).OrderBy(e => L(e, "t")))
+                foreach (var candle in candles
+                    .Where(c => c.StartMs >= createdMs && c.EndMs >= cursor && c.EndMs <= endTime)
+                    .OrderBy(c => c.StartMs))
                 {
-                    double open = N(c, "o"), high = N(c, "h"), low = N(c, "l");
-                    if (high <= 0 || low <= 0) continue;
-                    var stopHit = isLong ? low <= signal.Stop : high >= signal.Stop;
-                    var targetHit = isLong ? high >= signal.Target : low <= signal.Target;
-                    if (!stopHit && !targetHit) { _checkedUntil[signal.Id] = L(c, "t"); continue; }
+                    if (candle.High <= 0 || candle.Low <= 0) continue;
+                    var stopHit = isLong ? candle.Low <= signal.Stop : candle.High >= signal.Stop;
+                    var targetHit = isLong ? candle.High >= signal.Target : candle.Low <= signal.Target;
+                    if (!stopHit && !targetHit)
+                    {
+                        _checkedUntil[signal.Id] = candle.EndMs + 1;
+                        continue;
+                    }
+
                     var result = stopHit && targetHit ? "STOP (intrabar ambiguity)" : stopHit ? "STOP" : "TARGET";
-                    // a candle that opens beyond the stop fills at the open (gap)
-                    var exit = !stopHit ? signal.Target : open <= 0 ? signal.Stop : isLong ? Math.Min(signal.Stop, open) : Math.Max(signal.Stop, open);
-                    var at = DateTimeOffset.FromUnixTimeMilliseconds(Math.Min(L(c, "T"), now.ToUnixTimeMilliseconds()));
+                    var exit = !stopHit
+                        ? signal.Target
+                        : candle.Open <= 0
+                            ? signal.Stop
+                            : isLong ? Math.Min(signal.Stop, candle.Open) : Math.Max(signal.Stop, candle.Open);
+                    var at = DateTimeOffset.FromUnixTimeMilliseconds(candle.EndMs);
                     store.CloseSignal(signal.Id, result, exit, at);
-                    logger.LogInformation("Signal {SignalId} closed as {Result}", signal.Id, result);
+                    logger.LogInformation("Signal {SignalId} closed as {Result} using {Source} {Interval} candles", signal.Id, result, signal.PriceSource, interval);
                     break;
                 }
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException && !ct.IsCancellationRequested)
-            { logger.LogWarning("Exit check failed for {Coin}, will retry: {Reason}", signal.Coin, ex.Message); }
+            catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException or JsonException) && !ct.IsCancellationRequested)
+            {
+                logger.LogWarning("Exit check failed for {Coin} from {Source}; signal remains active and will retry: {Reason}", signal.Coin, signal.PriceSource, ex.Message);
+            }
         }
     }
 
@@ -936,12 +988,12 @@ sealed class BotStore
         var r = risk > 0 && s.ExitPrice is { } exit ? (exit - s.Entry) * (s.Direction == "LONG" ? 1 : -1) / risk : 0;
         try
         {
-            const string header = "opened_utc,closed_utc,coin,direction,strategy,entry,stop,target,exit,result,r_before_costs,news_score,trader_flow,r_after_costs,signal_id";
+            const string header = "opened_utc,closed_utc,coin,price_source,direction,strategy,entry,stop,target,exit,result,r_before_costs,news_score,trader_flow,r_after_costs,signal_id";
             if (File.Exists(_resultsPath) && File.ReadLines(_resultsPath).FirstOrDefault() != header)
                 File.Move(_resultsPath, _resultsPath + $".old-{DateTime.UtcNow:yyyyMMddHHmmss}");
             if (!File.Exists(_resultsPath)) File.WriteAllText(_resultsPath, header + "\n");
             if (File.ReadLines(_resultsPath).Any(line => line.EndsWith("," + s.Id, StringComparison.Ordinal))) return;
-            File.AppendAllText(_resultsPath, string.Join(",", s.CreatedAt.ToString("u"), s.ClosedAt?.ToString("u"), s.Coin, s.Direction, s.Strategy,
+            File.AppendAllText(_resultsPath, string.Join(",", s.CreatedAt.ToString("u"), s.ClosedAt?.ToString("u"), s.Coin, Q(s.PriceSource), s.Direction, s.Strategy,
                 F(s.Entry), F(s.Stop), F(s.Target), F(s.ExitPrice ?? 0), Q(s.Status), r.ToString("F3", CultureInfo.InvariantCulture), s.NewsScore, Q(s.TraderNote), (risk > 0 ? r - 0.0011 * s.Entry / risk : 0).ToString("F3", CultureInfo.InvariantCulture), s.Id) + "\n");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _logger.LogWarning(ex, "Could not write signal results"); }
@@ -1006,7 +1058,7 @@ sealed class BotConfig
 }
 sealed class EmailConfig { public string Host { get; set; } = "smtp.gmail.com"; public int Port { get; set; } = 587; public bool EnableSsl { get; set; } = true; public string From { get; set; } = ""; public string To { get; set; } = ""; }
 sealed class MarketConfig { public string Coin { get; set; } = ""; public string Dex { get; set; } = ""; public string NewsQuery { get; set; } = ""; public string BinanceSymbol { get; set; } = ""; public string TradingViewSymbol { get; set; } = ""; }
-record Candle(double Open, double High, double Low, double Close, double Volume, long EndMs);
+record Candle(double Open, double High, double Low, double Close, double Volume, long StartMs, long EndMs);
 record MarketData(double Mark, double Oracle, double? Funding, double? Premium, double DayNotional, string Source);
 record NewsHeadline(string Title, string Source, DateTimeOffset Date);
 record NewsView(int Score, List<NewsHeadline> Headlines, string? Error);
@@ -1027,6 +1079,8 @@ record SignalRecord(string Id, string Coin, string Dex, string Direction, double
     public string Strategy { get; init; } = "classic";
     public string TraderNote { get; init; } = "";
     public int NewsScore { get; init; }
+    // Older persisted signals predate explicit source tracking; they were checked against Hyperliquid.
+    public string PriceSource { get; init; } = "Hyperliquid";
 }
 record DashboardState(DateTimeOffset UpdatedAt, List<MarketView> Markets);
 record MarketView(string Coin, string Dex)
