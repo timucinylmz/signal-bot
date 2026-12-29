@@ -702,7 +702,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
 
             var createdMs = signal.CreatedAt.ToUnixTimeMilliseconds();
             var cursor = _checkedUntil.TryGetValue(signal.Id, out var checkedUntil) ? checkedUntil : createdMs;
-            var interval = now.ToUnixTimeMilliseconds() - cursor < TimeSpan.FromDays(3).TotalMilliseconds ? "1m" : "15m";
+            var interval = now - signal.CreatedAt < TimeSpan.FromDays(3) ? "1m" : "15m";
             var queryFrom = FloorToInterval(Math.Max(createdMs, cursor), interval);
 
             try
