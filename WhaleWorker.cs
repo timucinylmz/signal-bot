@@ -27,6 +27,7 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
         var seconds = int.TryParse(Environment.GetEnvironmentVariable("WHALE_POLL_SECONDS"), out var s) ? s : 60;
         Task scan = Task.CompletedTask;
         var retryScanAt = DateTimeOffset.MinValue;
+        await BackfillExitsAsync(ct);
         while (!ct.IsCancellationRequested)
         {
             try
@@ -66,6 +67,7 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
             try { held = await GetPositionsAsync(group.Key.Address, group.Key.Dex, ct); }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or KeyNotFoundException or InvalidOperationException && !ct.IsCancellationRequested)
             { continue; } // unknown is not the same as closed
+            await RefreshPriceAsync(group.Key.Dex, ct);
             foreach (var w in group) Apply(w.Address, w.Coin, w.Experimental, w.Listed, held.GetValueOrDefault(w.Coin));
         }
         lock (_gate) Save();
@@ -129,7 +131,7 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
     {
         var side = p.Size > 0 ? "LONG" : "SHORT";
         var exit = PriceOf(coin);
-        double? change = exit is { } x ? (x / p.EntryPrice - 1) * (p.Size > 0 ? 1 : -1) - FollowerCost : null;
+        double? change = exit is { } x && p.EntryPrice > 0 ? (x / p.EntryPrice - 1) * (p.Size > 0 ? 1 : -1) - FollowerCost : null;
         Queue($"[BALİNA] {coin} {side} kapatıldı",
             $"Hesap: {address}\nVarlık: {coin}\nKapanan yön: {side}\nŞu anki fiyat: {exit:G10}\nAçılış bildirimindeki fiyat: {p.EntryPrice:G10}\nTakip etseydin (komisyon düşülmüş, funding hariç): {(change is null ? "bilinmiyor" : (change.Value * 100).ToString("F2") + "%")}");
         try
@@ -141,8 +143,47 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
         catch (IOException ex) { logger.LogWarning(ex, "Could not write whale results"); }
     }
 
-    private double? PriceOf(string coin) => store.GetState().Markets.FirstOrDefault(m => string.Equals(m.Coin, coin, StringComparison.OrdinalIgnoreCase)) is
-        { Price: > 0, PriceSource: "Hyperliquid", PriceUpdatedAt: { } at } market && DateTimeOffset.UtcNow - at < TimeSpan.FromMinutes(2) ? market.Price : null;
+    private readonly Dictionary<string, (double Price, DateTime At)> _mids = new(StringComparer.OrdinalIgnoreCase);
+    private double? PriceOf(string coin) { lock (_gate) return _mids.TryGetValue(coin, out var m) && DateTime.UtcNow - m.At < TimeSpan.FromMinutes(2) ? m.Price : null; }
+
+    private async Task RefreshPriceAsync(string dex, CancellationToken ct)
+    {
+        try
+        {
+            using var doc = await PostAsync(new { type = "allMids", dex }, ct);
+            lock (_gate)
+                foreach (var coin in Coins.Where(c => DexOf(c) == dex))
+                    if (D(doc.RootElement, coin) is > 0 and var price) _mids[coin] = (price, DateTime.UtcNow);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException && !ct.IsCancellationRequested)
+        { logger.LogWarning("Whale price request failed: {Reason}", ex.Message); }
+    }
+
+    // Fill exit prices that could not be read when the close was announced, from the candle at that time.
+    private async Task BackfillExitsAsync(CancellationToken ct)
+    {
+        try
+        {
+            if (!File.Exists(ResultsPath)) return;
+            var lines = File.ReadAllLines(ResultsPath); var changed = false;
+            for (var i = 1; i < lines.Length; i++)
+            {
+                var f = lines[i].Split(',');
+                if (f.Length < 9 || f[7].Length > 0 || !DateTimeOffset.TryParse(f[1], Inv, DateTimeStyles.AssumeUniversal, out var closed) ||
+                    !double.TryParse(f[6], NumberStyles.Float, Inv, out var entry) || entry <= 0) continue;
+                var interval = DateTimeOffset.UtcNow - closed < TimeSpan.FromDays(3) ? "1m" : "15m";
+                var at = closed.ToUnixTimeMilliseconds();
+                using var doc = await PostAsync(new { type = "candleSnapshot", req = new { coin = f[3], interval, startTime = at - 900_000, endTime = at } }, ct);
+                var exit = doc.RootElement.EnumerateArray().Select(c => D(c, "c")).LastOrDefault();
+                if (exit <= 0) continue;
+                f[7] = exit.ToString("G10", Inv);
+                f[8] = (((exit / entry - 1) * (f[4] == "LONG" ? 1 : -1) - FollowerCost) * 100).ToString("F3", Inv);
+                lines[i] = string.Join(",", f); changed = true;
+            }
+            if (changed) File.WriteAllLines(ResultsPath, lines);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested) { logger.LogWarning(ex, "Could not fill missing whale exit prices"); }
+    }
 
     private string Trend(string coin)
     {
@@ -300,7 +341,7 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
     {
         var password = Environment.GetEnvironmentVariable("PERP_BOT_SMTP_PASSWORD");
         var email = config.Email;
-        if (string.IsNullOrWhiteSpace(password) || string.IsNullOrWhiteSpace(email.From) || string.IsNullOrWhiteSpace(email.To)) return;
+        if (string.IsNullOrWhiteSpace(password) || string.IsNullOrWhiteSpace(email.From) || string.IsNullOrWhiteSpace(email.To) || email.To.Contains("example.com", StringComparison.OrdinalIgnoreCase)) return;
         List<WhaleMail> pending;
         if (DateTimeOffset.UtcNow < _nextMailTry || email.From.Contains("example.com", StringComparison.OrdinalIgnoreCase)) return;
         lock (_gate) pending = _state.Outbox.ToList();

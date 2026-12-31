@@ -403,7 +403,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         if (_leaderAccounts is not null && DateTimeOffset.UtcNow - _leadersLoadedAt < TimeSpan.FromHours(Math.Clamp(config.TraderLeaderboardRefreshHours, 1, 168)))
             return _leaderAccounts;
 
-        using var response = await _http.GetAsync(config.TraderLeaderboardUrl, ct);
+        using var response = await _http.GetAsync(config.TraderLeaderboardUrl, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
         using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
         if (!doc.RootElement.TryGetProperty("leaderboardRows", out var rows) || rows.ValueKind != JsonValueKind.Array)
