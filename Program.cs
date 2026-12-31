@@ -214,7 +214,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         response.EnsureSuccessStatusCode();
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
         var fresh = doc.RootElement.EnumerateArray().Select(e => new Candle(N(e, "o"), N(e, "h"), N(e, "l"), N(e, "c"), N(e, "v"), L(e, "T")))
-            .Where(c => c.Close > 0 && c.High > 0 && c.Low > 0 && c.EndMs <= nowMs);
+            .Where(c => c.Close > 0 && c.High > 0 && c.Low > 0 && c.EndMs <= nowMs - 5000); // margin in case the local clock runs ahead
         var merged = cached.Concat(fresh).DistinctBy(c => c.EndMs).OrderBy(c => c.EndMs).ToList();
         _candleCache[key] = merged;
         return merged.ToList();

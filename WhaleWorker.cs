@@ -9,7 +9,7 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
 {
     private const double MinNotional = 50_000, MinNet = 25_000, FollowerCost = 0.0011;
     private const int MaxPerCoin = 5, MaxCandidates = 300, ScanWeightPerMinute = 400; // the API limit is 1200 per minute per IP
-    private static readonly string[] Coins = ["BTC", "ETH", "xyz:NVDA", "xyz:GOLD", "xyz:ANT"];
+    private readonly string[] Coins = config.Markets.Select(m => m.Coin).ToArray(); // same watch list as the signal scan
     private static readonly string StatePath = Path.Combine(AppContext.BaseDirectory, "whale-state.json");
     private static readonly string ResultsPath = Path.Combine(AppContext.BaseDirectory, "whale-results.csv");
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
@@ -53,7 +53,7 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
         List<(string Address, string Coin, bool Listed, bool Experimental)> watch;
         lock (_gate)
         {
-            var listed = _state.Accounts.Select(a => (a.Address, a.Coin, true, a.Experimental)).ToList();
+            var listed = _state.Accounts.Where(a => Coins.Contains(a.Coin)).Select(a => (a.Address, a.Coin, true, a.Experimental)).ToList();
             // an account removed from the list is still followed until its announced position closes
             var orphaned = _state.Positions.Where(p => p.Value.Alerted).Select(p => p.Key.Split('|'))
                 .Where(k => !listed.Any(a => a.Address == k[0] && a.Coin == k[1])).Select(k => (k[0], k[1], false, false));
@@ -61,13 +61,14 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
             foreach (var key in _state.Positions.Keys.ToList())
                 if (!watch.Any(w => Key(w.Address, w.Coin) == key)) _state.Positions.Remove(key);
         }
+        var priced = new HashSet<string>(); // one price request per DEX and cycle
         foreach (var group in watch.GroupBy(w => (w.Address, Dex: DexOf(w.Coin))))
         {
             Dictionary<string, (double Size, double Value)> held;
             try { held = await GetPositionsAsync(group.Key.Address, group.Key.Dex, ct); }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or KeyNotFoundException or InvalidOperationException && !ct.IsCancellationRequested)
             { continue; } // unknown is not the same as closed
-            await RefreshPriceAsync(group.Key.Dex, ct);
+            if (priced.Add(group.Key.Dex)) await RefreshPriceAsync(group.Key.Dex, watch.Where(w => DexOf(w.Coin) == group.Key.Dex).Select(w => w.Coin).Distinct().ToList(), ct);
             foreach (var w in group) Apply(w.Address, w.Coin, w.Experimental, w.Listed, held.GetValueOrDefault(w.Coin));
         }
         lock (_gate) Save();
@@ -146,13 +147,13 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
     private readonly Dictionary<string, (double Price, DateTime At)> _mids = new(StringComparer.OrdinalIgnoreCase);
     private double? PriceOf(string coin) { lock (_gate) return _mids.TryGetValue(coin, out var m) && DateTime.UtcNow - m.At < TimeSpan.FromMinutes(2) ? m.Price : null; }
 
-    private async Task RefreshPriceAsync(string dex, CancellationToken ct)
+    private async Task RefreshPriceAsync(string dex, List<string> coins, CancellationToken ct)
     {
         try
         {
             using var doc = await PostAsync(new { type = "allMids", dex }, ct);
             lock (_gate)
-                foreach (var coin in Coins.Where(c => DexOf(c) == dex))
+                foreach (var coin in coins)
                     if (D(doc.RootElement, coin) is > 0 and var price) _mids[coin] = (price, DateTime.UtcNow);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException && !ct.IsCancellationRequested)
@@ -180,7 +181,7 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
                 f[8] = (((exit / entry - 1) * (f[4] == "LONG" ? 1 : -1) - FollowerCost) * 100).ToString("F3", Inv);
                 lines[i] = string.Join(",", f); changed = true;
             }
-            if (changed) File.WriteAllLines(ResultsPath, lines);
+            if (changed) { File.WriteAllLines(ResultsPath + ".tmp", lines); File.Move(ResultsPath + ".tmp", ResultsPath, true); }
         }
         catch (Exception ex) when (!ct.IsCancellationRequested) { logger.LogWarning(ex, "Could not fill missing whale exit prices"); }
     }
