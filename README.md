@@ -74,4 +74,12 @@ Dosyalar `~/SignalBot` klasöründedir.
 - **Yenileme:** 7 günde bir; listeye giren ve çıkanlar mail ile bildirilir.
 - **Sonuçlar:** `~/SignalBot/whale-results.csv` (bildirim anındaki fiyatla takip getirisi). Durum: `~/SignalBot/whale-state.json`.
 - Geçmiş başarı geleceği göstermez. Adaylar yalnızca liderlik tablosunun ilk 300 hesabından gelir.
-- 90 günden önceden açılmış pozisyon kârları seçimde sayılmaz (zararlar sayılır). İşlem geçmişi tam okunamayan hesap alınmaz.
+- 90 günden önceden açılmış pozisyon kârları (ve pozitif funding) seçimde sayılmaz; zararlar ve ödenen funding sayılır. İşlem veya funding geçmişi tam okunamayan hesap alınmaz.
+- Balina listesi ve açık bildirilmiş pozisyonlar yerel panelde ve `/api/whales` uç noktasında görünür. `/api/health` mail kuyruğu ve tarama durumunu döndürür.
+- `BotWorker` ve `WhaleWorker` tek `HyperliquidClient` (ortak hız limiti, retry-after ve fiyat önbelleği) ile tek `EmailOutboxService` kullanır.
+
+## Testler
+
+```bash
+dotnet test tests/HyperliquidSignalBot.Tests/HyperliquidSignalBot.Tests.csproj
+```
