@@ -8,7 +8,7 @@ using System.Text.Json;
 sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> logger) : BackgroundService
 {
     private const double MinNotional = 50_000, MinNet = 25_000, FollowerCost = 0.0011;
-    private const int MaxPerCoin = 5, MaxCandidates = 300, ScanWeightPerMinute = 500; // the API limit is 1200 per minute per IP
+    private const int MaxPerCoin = 5, MaxCandidates = 300, ScanWeightPerMinute = 400; // the API limit is 1200 per minute per IP
     private static readonly string[] Coins = ["BTC", "ETH", "xyz:NVDA", "xyz:GOLD", "xyz:ANT"];
     private static readonly string StatePath = Path.Combine(AppContext.BaseDirectory, "whale-state.json");
     private static readonly string ResultsPath = Path.Combine(AppContext.BaseDirectory, "whale-results.csv");
@@ -324,7 +324,8 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
         while (throttle)
         {
             while (_spent.Count > 0 && DateTime.UtcNow - _spent.Peek().At > TimeSpan.FromSeconds(60)) _spent.Dequeue();
-            if (_spent.Sum(x => x.Weight) < ScanWeightPerMinute) break;
+            // leave the first 90 seconds after each 15-minute close to the signal scan
+            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 900 >= 90 && _spent.Sum(x => x.Weight) < ScanWeightPerMinute) break;
             await Task.Delay(2000, ct);
         }
         using var response = await _http.PostAsJsonAsync(config.HyperliquidInfoUrl, body, ct);

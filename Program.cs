@@ -68,6 +68,8 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
     private DateTimeOffset _leadersLoadedAt = DateTimeOffset.MinValue;
     private readonly Dictionary<string, (DateTimeOffset At, List<LeaderAccount> Accounts)> _whaleAccountsByMarket = new(StringComparer.OrdinalIgnoreCase);
     private DateTimeOffset _lastScan = DateTimeOffset.MinValue;
+    private bool _scanFailed;
+    private readonly Dictionary<string, List<Candle>> _candleCache = new();
     private DateTimeOffset _lastExitCheck = DateTimeOffset.MinValue;
     private readonly Dictionary<string, long> _checkedUntil = new();
     private DateTimeOffset _lastPricePoll = DateTimeOffset.MinValue;
@@ -91,13 +93,16 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
                     _lastPricePoll = now;
                 }
                 var bucketSeconds = Math.Clamp(config.ScanEveryMinutes, 5, 1440) * 60L;
-                if ((now.ToUnixTimeSeconds() - 15) / bucketSeconds != (_lastScan.ToUnixTimeSeconds() - 15) / bucketSeconds)
+                if ((now.ToUnixTimeSeconds() - 15) / bucketSeconds != (_lastScan.ToUnixTimeSeconds() - 15) / bucketSeconds
+                    || (_scanFailed && now - _lastScan >= TimeSpan.FromMinutes(2)))
                 {
+                    _scanFailed = false;
                     foreach (var market in config.Markets)
                     {
+                        await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
                         try { await ScanMarketAsync(market, stoppingToken); }
                         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-                        catch (Exception ex) { store.SetStatus(market, $"API tarama hatası: {ex.Message}"); logger.LogWarning(ex, "Scan failed for {Coin}", market.Coin); }
+                        catch (Exception ex) { _scanFailed = true; store.SetStatus(market, $"API tarama hatası: {ex.Message}"); logger.LogWarning(ex, "Scan failed for {Coin}", market.Coin); }
                     }
                     _lastScan = now;
                 }
@@ -156,7 +161,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
             {
-                _hyperliquidRetryAfter = DateTimeOffset.UtcNow.AddMinutes(5);
+                _hyperliquidRetryAfter = DateTimeOffset.UtcNow + RetryDelay(ex);
                 foreach (var market in config.Markets.Where(m => m.Dex == dex))
                 {
                     if (!string.IsNullOrWhiteSpace(market.BinanceSymbol))
@@ -192,14 +197,27 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         return new MarketData(price, price, null, null, volume, "Binance Spot");
     }
 
+    // Closed candles are kept in memory; only newer ones are requested (the API limits request weight).
     private async Task<List<Candle>> GetHyperliquidCandlesAsync(MarketConfig market, string interval, DateTimeOffset now, int historyDays, CancellationToken ct)
     {
-        var request = new { type = "candleSnapshot", req = new { coin = market.Coin, interval, startTime = now.AddDays(-historyDays).ToUnixTimeMilliseconds(), endTime = now.ToUnixTimeMilliseconds() } };
+        var key = $"{market.Coin}|{interval}";
+        var intervalMs = interval switch { "1m" => 60_000L, "5m" => 300_000L, "15m" => 900_000L, "1h" => 3_600_000L, "4h" => 14_400_000L, "1d" => 86_400_000L, _ => 0L };
+        var nowMs = now.ToUnixTimeMilliseconds();
+        var oldest = now.AddDays(-historyDays).ToUnixTimeMilliseconds();
+        var cached = _candleCache.GetValueOrDefault(key) ?? [];
+        cached.RemoveAll(c => c.EndMs < oldest);
+        // no candle can have closed since the last one we hold
+        if (cached.Count > 0 && intervalMs > 0 && nowMs < cached[^1].EndMs + intervalMs) return cached.ToList();
+        var start = cached.Count > 0 ? cached[^1].EndMs + 1 : oldest;
+        var request = new { type = "candleSnapshot", req = new { coin = market.Coin, interval, startTime = start, endTime = nowMs } };
         using var response = await _http.PostAsJsonAsync(config.HyperliquidInfoUrl, request, ct);
         response.EnsureSuccessStatusCode();
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-        return doc.RootElement.EnumerateArray().Select(e => new Candle(N(e, "o"), N(e, "h"), N(e, "l"), N(e, "c"), N(e, "v"), L(e, "T")))
-            .Where(c => c.Close > 0 && c.High > 0 && c.Low > 0 && c.EndMs <= now.ToUnixTimeMilliseconds()).DistinctBy(c => c.EndMs).OrderBy(c => c.EndMs).ToList();
+        var fresh = doc.RootElement.EnumerateArray().Select(e => new Candle(N(e, "o"), N(e, "h"), N(e, "l"), N(e, "c"), N(e, "v"), L(e, "T")))
+            .Where(c => c.Close > 0 && c.High > 0 && c.Low > 0 && c.EndMs <= nowMs);
+        var merged = cached.Concat(fresh).DistinctBy(c => c.EndMs).OrderBy(c => c.EndMs).ToList();
+        _candleCache[key] = merged;
+        return merged.ToList();
     }
 
     private async Task<List<Candle>> GetBinanceCandlesAsync(MarketConfig market, string interval, DateTimeOffset now, int historyDays, CancellationToken ct)
@@ -223,6 +241,10 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
         return candles.GroupBy(c => c.EndMs).Select(g => g.First()).OrderBy(c => c.EndMs).ToList();
     }
 
+    // No HTTP status means the network was down (e.g. right after sleep): try again soon.
+    private static TimeSpan RetryDelay(Exception ex) =>
+        ex is HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } ? TimeSpan.FromSeconds(90) : TimeSpan.FromSeconds(30);
+
     private static double At(JsonElement row, int index) => double.TryParse(row[index].ToString(), CultureInfo.InvariantCulture, out var value) ? value : 0;
 
     private async Task ScanMarketAsync(MarketConfig market, CancellationToken ct)
@@ -241,6 +263,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
                 try { candles = await GetBinanceCandlesAsync(market, interval, now, historyDays, ct); }
                 catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
                 {
+                    _scanFailed = true;
                     store.SetStatus(market, $"Hyperliquid ve Binance mum verisi şu anda erişilemiyor: {ex.Message}");
                     return;
                 }
@@ -250,13 +273,14 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             }
             else if (now < _hyperliquidRetryAfter)
             {
+                _scanFailed = true;
                 store.SetStatus(market, "Hyperliquid API geçici olarak erişilemiyor; bu market için yedek kaynak tanımlı değil.");
                 return;
             }
             else try { candles = await GetHyperliquidCandlesAsync(market, interval, now, historyDays, ct); }
             catch (Exception ex) when (!string.IsNullOrWhiteSpace(market.BinanceSymbol) && ex is (HttpRequestException or TaskCanceledException))
             {
-                _hyperliquidRetryAfter = DateTimeOffset.UtcNow.AddMinutes(5);
+                _hyperliquidRetryAfter = DateTimeOffset.UtcNow + RetryDelay(ex);
                 logger.LogWarning("Hyperliquid candles unavailable for {Coin}/{Interval}; using Binance spot {Symbol}", market.Coin, interval, market.BinanceSymbol);
                 candles = await GetBinanceCandlesAsync(market, interval, now, historyDays, ct);
                 usedBinance = true;
@@ -294,7 +318,7 @@ sealed class BotWorker(BotConfig config, BotStore store, ILogger<BotWorker> logg
             marketData = new MarketData(N(ctx, "markPx"), N(ctx, "oraclePx"), N(ctx, "funding"), N(ctx, "premium"), N(ctx, "dayNtlVlm"), "Hyperliquid");
         }
         catch (Exception ex) when (!string.IsNullOrWhiteSpace(market.BinanceSymbol) && ex is (HttpRequestException or TaskCanceledException))
-        { _hyperliquidRetryAfter = DateTimeOffset.UtcNow.AddMinutes(5); _binanceFallbackMarkets.Add(market.Coin); usedBinance = true; marketData = await GetBinanceMarketDataAsync(market, ct); await UpdateBinancePriceAsync(market, ct); logger.LogWarning("Using Binance spot stats for {Coin}: {Reason}", market.Coin, ex.Message); }
+        { _hyperliquidRetryAfter = DateTimeOffset.UtcNow + RetryDelay(ex); _binanceFallbackMarkets.Add(market.Coin); usedBinance = true; marketData = await GetBinanceMarketDataAsync(market, ct); await UpdateBinancePriceAsync(market, ct); logger.LogWarning("Using Binance spot stats for {Coin}: {Reason}", market.Coin, ex.Message); }
         var news = await ReadNewsAsync(market, ct);
         var open = store.GetOpenSignal(market.Coin);
         var reason = Explain(technicals, marketData, news);
