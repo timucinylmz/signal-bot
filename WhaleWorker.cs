@@ -9,7 +9,7 @@ sealed class WhaleWorker(BotConfig config, BotStore store, ILogger<WhaleWorker> 
 {
     private const double MinNotional = 50_000, MinNet = 25_000, FollowerCost = 0.0011;
     private const int MaxPerCoin = 5, MaxCandidates = 300, ScanWeightPerMinute = 500; // the API limit is 1200 per minute per IP
-    private static readonly string[] Coins = ["BTC", "ETH", "xyz:NVDA", "xyz:MSFT", "xyz:GOLD", "xyz:ANT"];
+    private static readonly string[] Coins = ["BTC", "ETH", "xyz:NVDA", "xyz:GOLD", "xyz:ANT"];
     private static readonly string StatePath = Path.Combine(AppContext.BaseDirectory, "whale-state.json");
     private static readonly string ResultsPath = Path.Combine(AppContext.BaseDirectory, "whale-results.csv");
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;

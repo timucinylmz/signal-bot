@@ -4,7 +4,7 @@ Halka açık piyasa ve haber verisini okuyup sinyal e-postası gönderen bot ve 
 
 ## Marketler
 
-BTC, ETH, `xyz:NVDA`, `xyz:MSFT`, `xyz:GOLD`, `xyz:ANT` (örnek ayar dosyasındaki liste). `appsettings.json` içindeki `Markets` bölümünden değiştirilir.
+BTC, ETH, `xyz:NVDA`, `xyz:GOLD`, `xyz:ANT` (örnek ayar dosyasındaki liste). `appsettings.json` içindeki `Markets` bölümünden değiştirilir.
 
 ## macOS kurulumu
 
